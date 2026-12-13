@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "skyrim-fpv",
+  "version-semver": "1.0.0",
+  "dependencies": [
+    "directxmath",
+    "directxtk",
+    {
+      "name": "imgui",
+      "features": [ "dx11-binding" ]
+    },
+    "rapidcsv",
+    {
+      "name": "spdlog",
+      "default-features": false,
+      "features": [ "wchar" ]
+    }
+  ],
+  "builtin-baseline": "db20020a4860fff83f4345c0f67f24eba553b7d7"
+}

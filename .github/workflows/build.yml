@@ -1,0 +1,72 @@
+# Builds SkyrimFPV.dll on GitHub's Windows runners, so you don't need a Windows PC.
+# Push this repo to GitHub, open the Actions tab, and download the "SkyrimFPV" artifact.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One build at a time, so two pushes never race to publish the release.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Flight model unit tests
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Isrc tests/flight_test.cpp src/FlightModel.cpp -o flight_test.exe || \
+          (cl /std:c++20 /EHsc /O2 /Isrc tests/flight_test.cpp src/FlightModel.cpp /Fe:flight_test.exe)
+          ./flight_test.exe
+
+      - name: Generate SkyrimFPV.esp
+        run: python tools/make_esp.py dist/SkyrimFPV.esp
+
+      # Keep the compiled libraries (CommonLib, vcpkg packages) between builds so only the mod
+      # itself is recompiled. Saved under a new key each run; restored from the newest match.
+      - name: Restore build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: build-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json', 'CMakePresets.json') }}-${{ github.sha }}
+          restore-keys: |
+            build-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json', 'CMakePresets.json') }}-
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          git -C $env:VCPKG_ROOT fetch --quiet origin db20020a4860fff83f4345c0f67f24eba553b7d7
+          cmake --preset release
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: SkyrimFPV
+          path: dist/
+
+      - name: Publish as the "latest" release (public download for the Steam Deck installer)
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -c "import shutil; shutil.make_archive('SkyrimFPV', 'zip', 'dist')"
+          gh release view latest *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload latest SkyrimFPV.zip --clobber
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            gh release edit latest --notes "Built from ${{ github.sha }}. Install on Steam Deck or Windows: see the README. Mod managers: install this zip."
+          } else {
+            gh release create latest SkyrimFPV.zip --title "Skyrim-FPV / SlowBlinkFPV (latest build)" --notes "Built from ${{ github.sha }}. Install on Steam Deck or Windows: see the README. Mod managers: install this zip." --latest
+          }
