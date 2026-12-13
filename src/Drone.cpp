@@ -820,20 +820,6 @@ namespace sf::drone
 				return;
 			}
 
-			// Backup ground check from the terrain heightmap: catches the ground even where its
-			// collision hasn't streamed in yet.
-			if (g.flightTime > cfg.collisionGraceSeconds) {
-				float land = 0.0f;
-				RE::NiPoint3 below{};
-				if (auto tes = RE::TES::GetSingleton(); tes && tes->GetLandHeight(after, land) && after.z < land - 30.0f &&
-					!Raycast(RE::NiPoint3{ after.x, after.y, land + 400.0f }, RE::NiPoint3{ after.x, after.y, land - 400.0f }, below)) {
-					// Well under the terrain, and no real collision there yet: count it as hitting the ground.
-					SKSE::log::info("Impact: terrain heightmap at ({:.0f}, {:.0f}, {:.0f})", after.x, after.y, land);
-					Strike(RE::NiPoint3{ after.x, after.y, land }, velDir);
-					return;
-				}
-			}
-
 			if (g.flightTime > cfg.collisionGraceSeconds) {
 				// Sweep a little ahead so fast passes through thin geometry still register.
 				RE::NiPoint3 ahead = velDir;
