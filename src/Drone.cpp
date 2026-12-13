@@ -41,6 +41,7 @@ namespace sf::drone
 			int ticks{ 0 };
 			double logTimer{ 0 };
 			bool calibrating{ false };
+			bool wasThirdPerson{ false };
 			clock::time_point lastTick{};
 			RE::NiQuaternion camQ{};
 			RE::NiPoint3 camPos{};
@@ -468,9 +469,12 @@ namespace sf::drone
 		}
 
 		// Switch straight to the free-camera state (what tfc does), remembering where we came from.
-		bool EnterFreeCamera(RE::PlayerCamera* a_cam)
+		bool EnterFreeCamera(RE::PlayerCamera* a_cam, bool a_remember = true)
 		{
-			g.prevCamState = a_cam->currentState;
+			if (a_remember) {
+				g.prevCamState = a_cam->currentState;
+				g.wasThirdPerson = a_cam->IsCurrentState(RE::CameraStates::kThirdPerson, RE::CameraStates::kThirdPerson);
+			}
 			auto& freeState = a_cam->GetRuntimeData().cameraStates[RE::CameraStates::kFree];
 			if (freeState)
 				a_cam->SetState(freeState.get());
@@ -485,13 +489,14 @@ namespace sf::drone
 
 		void ExitFreeCamera(RE::PlayerCamera* a_cam)
 		{
+			g.prevCamState.reset();
 			if (!a_cam || !InFreeCamera(a_cam))
 				return;
-			if (g.prevCamState && g.prevCamState.get() != a_cam->currentState.get())
-				a_cam->SetState(g.prevCamState.get());
-			if (InFreeCamera(a_cam))
+			// Go straight back to the view they had (a saved state pointer can be stale after a move).
+			if (g.wasThirdPerson)
+				a_cam->ForceThirdPerson();
+			else
 				a_cam->ForceFirstPerson();
-			g.prevCamState.reset();
 		}
 
 		// Show/hide the player's own models (first and third person).
@@ -561,6 +566,14 @@ namespace sf::drone
 				lastHandover = clock::now();
 				MoveToProper(player, pos);  // crossing into a new cell: let the game load around us
 				SKSE::log::info("Lightning: handed player over to cell at ({:.0f}, {:.0f})", pos.x, pos.y);
+				// Moving the player resets the camera; put the fairy view straight back.
+				SKSE::GetTaskInterface()->AddTask([]() {
+					auto cam = RE::PlayerCamera::GetSingleton();
+					if (g.phase == Phase::kFlying && cam && !InFreeCamera(cam)) {
+						SKSE::log::info("Lightning: camera was reset by the move; re-entering");
+						EnterFreeCamera(cam, false);
+					}
+				});
 			} else {
 				player->SetPosition(pos, true);
 			}
@@ -811,7 +824,10 @@ namespace sf::drone
 			// collision hasn't streamed in yet.
 			if (g.flightTime > cfg.collisionGraceSeconds) {
 				float land = 0.0f;
-				if (auto tes = RE::TES::GetSingleton(); tes && tes->GetLandHeight(after, land) && after.z < land) {
+				RE::NiPoint3 below{};
+				if (auto tes = RE::TES::GetSingleton(); tes && tes->GetLandHeight(after, land) && after.z < land - 30.0f &&
+					!Raycast(RE::NiPoint3{ after.x, after.y, land + 400.0f }, RE::NiPoint3{ after.x, after.y, land - 400.0f }, below)) {
+					// Well under the terrain, and no real collision there yet: count it as hitting the ground.
 					SKSE::log::info("Impact: terrain heightmap at ({:.0f}, {:.0f}, {:.0f})", after.x, after.y, land);
 					Strike(RE::NiPoint3{ after.x, after.y, land }, velDir);
 					return;
