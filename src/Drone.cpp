@@ -71,10 +71,8 @@ namespace sf::drone
 			// --- world streaming (SlowBlinkFPV) ---
 			RE::TESWorldSpace* world{ nullptr };  // remembered: an unloaded player has no cell to ask
 			bool guard{ false };        // cell states read sensibly at launch, so trust them
-			bool trustGrid{ false };    // same for the loaded grid's centre
 			double sinceMove{ 1e9 };    // seconds since the last handover
-			bool moveQueued{ false };   // handover to do in the next player update
-			RE::NiPoint3 moveTo{};
+			bool landMoved{ false };    // the one real "move to" of a landing has been done
 			Vec3 lead{};                // how far ahead of the drone the player is carried (game units)
 			bool flown{ false };        // the flight already advanced this frame
 			RE::NiPoint3 sweepFrom{};   // collision has been checked up to here
@@ -834,13 +832,23 @@ namespace sf::drone
 			return c ? stream::Overshoot(a_pos.x, a_pos.y, c->cellX, c->cellY) : 1e9;
 		}
 
-		// Same, also counting the centre of the loaded area. The game lets that centre trail a little.
-		double GridLag(const RE::NiPoint3& a_pos)
+		// Keeps the player registered in a loaded cell while SetPosition carries them. The game follows the
+		// position with its loading, but not with the player's cell: once that cell unloads it can be
+		// cleared, and 1.7.104 crashes on a player with no cell (PlayerCharacter::UpdateDynamicDOF). This is
+		// cheap. The real "move to" causes a visible hitch and resets the camera, so not in flight.
+		void KeepPlayerInLoadedCell(RE::PlayerCharacter* a_player)
 		{
-			double lag = PlayerCellLag(a_pos);
-			if (auto tes = RE::TES::GetSingleton(); g.trustGrid && tes)
-				lag = std::max(lag, stream::Overshoot(a_pos.x, a_pos.y, tes->currentGridX, tes->currentGridY));
-			return lag;
+			auto cell = a_player->GetParentCell();
+			if (cell && (cell->IsInteriorCell() || cell->IsAttached()))
+				return;
+			auto loaded = LoadedCellAt(a_player->GetPosition());
+			if (!loaded || loaded == cell || !(loaded->IsInteriorCell() || loaded->IsAttached()))
+				return;
+			auto c = loaded->GetCoordinates();
+			SKSE::log::info("Player's cell {}; registering them in ({}, {})", cell ? "unloaded" : "was cleared", c ? c->cellX : 0,
+				c ? c->cellY : 0);
+			crash::Step("register cell");
+			a_player->SetParentCell(loaded);
 		}
 
 		RE::NiPoint3 LoadedPointTowards(RE::PlayerCharacter* a_player, const RE::NiPoint3& a_target)
@@ -879,14 +887,7 @@ namespace sf::drone
 				{ a_at.x + static_cast<float>(g.lead.x), a_at.y + static_cast<float>(g.lead.y), a_at.z - 64.0f });
 			player->SetPosition(pos, true);
 			KeepPlayerSafe(player);
-
-			constexpr double kHandoverInterval = 0.75;
-			g.sinceMove += a_dt;
-			if (!g.moveQueued && g.sinceMove > kHandoverInterval && GridLag(pos) > stream::kRecenterOvershoot) {
-				g.moveQueued = true;
-				g.sinceMove = 0;
-				g.moveTo = pos;
-			}
+			KeepPlayerInLoadedCell(player);
 		}
 
 		// Decides where the player will stand: the ground under the drone, else the last ground it saw.
@@ -908,6 +909,7 @@ namespace sf::drone
 			g.landingFellBack = !found;
 			g.burst = false;
 			g.sinceMove = 1e9;
+			g.landMoved = false;
 			SKSE::log::info("Landing at ({:.0f}, {:.0f}, {:.0f}){}", g.landing.x, g.landing.y, g.landing.z,
 				found ? "" : " - no ground below, using the last ground seen");
 		}
@@ -921,6 +923,7 @@ namespace sf::drone
 			g.settled = 0;
 			g.landingFellBack = true;
 			g.sinceMove = 1e9;
+			g.landMoved = false;
 			g.burst = a_burst;
 			g.burstCast = false;
 			g.burstTime = 0;
@@ -989,7 +992,7 @@ namespace sf::drone
 			if (!player)
 				return;
 			constexpr double kLandingTimeout = 8.0;
-			constexpr double kStepInterval = 0.75;
+			constexpr double kRegisterAfter = 1.5;
 			constexpr double kDirectMoveAfter = 5.0;
 			constexpr double kMoveRetry = 3.0;
 			constexpr int kSettleFrames = 10;
@@ -1000,21 +1003,29 @@ namespace sf::drone
 				return;
 			g.landingTime += a_dt;
 
-			const bool inPlace = PlayerCellLag(g.landing) <= 0.0;
-			if (inPlace) {
-				player->SetPosition(g.landing, true);
-			} else if (g.landingTime < kDirectMoveAfter) {
-				// Hop there through loaded cells, letting the world load along the way: no loading screen.
-				const RE::NiPoint3 step = LoadedPointTowards(player, g.landing);
+			// Go there through loaded cells, letting the world load along the way: no loading screen.
+			const RE::NiPoint3 step = LoadedPointTowards(player, g.landing);
+			const bool atSpot = (step - g.landing).Length() < 1.0f;
+			if (atSpot || g.landingTime < kDirectMoveAfter) {
 				player->SetPosition(step, true);
-				if (g.sinceMove > kStepInterval && PlayerCellLag(step) > 0.0 && WorldReady(step)) {
-					g.sinceMove = 0;
-					MoveToProper(player, step);
-				}
+				KeepPlayerInLoadedCell(player);
 			} else if (g.sinceMove > kMoveRetry) {
 				g.sinceMove = 0;
 				MoveToProper(player, g.landing);
 			}
+			// Once there, one real "move to" so the game files the player under the right cell.
+			if (atSpot && PlayerCellLag(g.landing) > 0.0) {
+				if (!g.landMoved) {
+					g.landMoved = true;
+					g.sinceMove = 0;
+					MoveToProper(player, g.landing);
+				} else if (auto cell = LoadedCellAt(g.landing); cell && g.sinceMove > kRegisterAfter) {
+					g.sinceMove = 0;
+					SKSE::log::warn("Landing: move did not change the player's cell; registering it");
+					player->SetParentCell(cell);
+				}
+			}
+			const bool inPlace = atSpot && PlayerCellLag(g.landing) <= 0.0;
 
 			const bool ready = inPlace && WorldReady(g.landing) && player->Get3D(false) && player->GetCharController();
 			g.settled = ready ? g.settled + 1 : 0;
@@ -1368,7 +1379,6 @@ namespace sf::drone
 			g.sinceMove = 1e9;
 			g.fallGuard = 0;
 			g.flown = false;
-			g.moveQueued = false;
 			g.shotWanted = g.shotCast = false;
 			g.recover = 0;
 			g.lastUpkeep = clock::now();
@@ -1378,14 +1388,7 @@ namespace sf::drone
 			// The caster is standing in a loaded cell. If the game's data doesn't say so, we're reading it
 			// wrong for this version, so carry the player without checking.
 			g.guard = CellReady(player->GetPosition());
-			if (auto tes = RE::TES::GetSingleton(); tes && !tes->interiorCell) {
-				const auto at = player->GetPosition();
-				g.trustGrid = std::abs(tes->currentGridX - stream::CellIndex(at.x)) <= 1 &&
-				              std::abs(tes->currentGridY - stream::CellIndex(at.y)) <= 1;
-			} else {
-				g.trustGrid = false;
-			}
-			SKSE::log::info("World streaming: cell checks {}, grid {}", g.guard ? "on" : "OFF", g.trustGrid ? "trusted" : "not used");
+			SKSE::log::info("World streaming: cell checks {}", g.guard ? "on" : "OFF");
 			g.phase = Phase::kFlying;
 			HoldAutosaves();
 			SKSE::log::info("Entering drone camera");
@@ -1424,17 +1427,9 @@ namespace sf::drone
 			}
 			if (IsLoadingScreen())
 				return;
-			if (std::exchange(g.moveQueued, false)) {
-				auto player = RE::PlayerCharacter::GetSingleton();
-				// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
-				if (player && WorldReady(g.moveTo)) {
-					crash::Step("handover");
-					MoveToProper(player, g.moveTo);
-				}
-			}
 			crash::Step("shot");
 			FireShot();
-			if (!InFreeCamera(a_cam)) {  // a handover can reset the camera
+			if (!InFreeCamera(a_cam)) {
 				crash::Step("camera");
 				EnterFreeCamera(a_cam, false);
 			}
@@ -1475,7 +1470,7 @@ namespace sf::drone
 				Launch(static_cast<Kind>(kind));
 			if (g.recover > 0)
 				RecoverView(cam, dt);
-			// The flight normally advances in the free camera's update. If a handover has knocked us out of
+			// The flight normally advances in the free camera's update. If something has knocked us out of
 			// that camera, fly this frame from here so nothing freezes or skips.
 			if (g.phase == Phase::kFlying && !g.flown && !InFreeCamera(cam) && !IsLoadingScreen())
 				Fly();
@@ -1495,6 +1490,9 @@ namespace sf::drone
 		{
 			static void Update(RE::PlayerCharacter* a_this, float a_delta)
 			{
+				// Before the game's own update: that's where it crashes if the player has no cell.
+				if (g.phase != Phase::kIdle)
+					KeepPlayerInLoadedCell(a_this);
 				_Update(a_this, a_delta);
 				if (static bool seen = false; !std::exchange(seen, true))
 					SKSE::log::info("Player update hook is running");
