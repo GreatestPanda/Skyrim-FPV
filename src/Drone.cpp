@@ -28,7 +28,6 @@ namespace sf::drone
 		constexpr double kUnitsPerMeter = 70.0;  // 1 Skyrim unit ~= 1.43 cm
 		constexpr std::uint32_t kPadRB = 0x0200;  // XInput right shoulder
 		constexpr std::uint32_t kPadLB = 0x0100;  // XInput left shoulder
-		constexpr RE::FormID kXMarker = 0x0000003B;
 
 		enum class Phase { kIdle, kFlying, kEnding };
 
@@ -57,8 +56,7 @@ namespace sf::drone
 			// --- FPV Blaster ---
 			RE::SpellItem* shot{ nullptr };
 			bool shotStreams{ false };      // concentration spell: follows the drone while held
-			RE::ObjectRefHandle muzzle{};   // invisible marker the shots are cast from
-			RE::NiPoint3 muzzleMade{};
+			RE::ProjectileHandle stream{};  // the flame or beam in the air right now
 
 			// --- FPV Kamikaze ---
 			bool burst{ false };            // Fire Storm still to be cast, or still burning
@@ -100,21 +98,12 @@ namespace sf::drone
 
 			// A shot asked for by the flight step, fired in the next player update.
 			bool shotWanted{ false };
-			bool shotCast{ false };
 			RE::NiPoint3 shotFrom{}, shotDir{};
 		} g;
 
 		RE::SpellItem* g_payload{ nullptr };
 		RE::SpellItem* g_ice{ nullptr };
 		std::vector<RE::SpellItem*> g_ownSpells;
-
-		// Markers that have finished casting, kept until their projectiles are gone.
-		struct SpentMuzzle
-		{
-			RE::ObjectRefHandle ref;
-			clock::time_point at;
-		};
-		std::vector<SpentMuzzle> g_spent;
 
 		// Autosave settings as they were before the flight. A save made mid-flight holds a player who is
 		// hidden, in the air and in the drone camera, and loads broken.
@@ -654,59 +643,32 @@ namespace sf::drone
 			return usable ? spell : g_ice;
 		}
 
-		void RetireMuzzle()
+		// Flames and beams have no caster keeping them alive or ending them, so the mod does both.
+		void StopStream()
 		{
-			if (g.muzzle)
-				g_spent.push_back({ g.muzzle, clock::now() });
-			g.muzzle = {};
-		}
-
-		// Deletes old markers.
-		void CleanMuzzles()
-		{
-			std::erase_if(g_spent, [](const SpentMuzzle& m) {
-				if (clock::now() - m.at < std::chrono::seconds(10))
-					return false;
-				if (auto ref = m.ref.get()) {
-					ref->Disable();
-					ref->SetDelete(true);
-				}
-				return true;
-			});
-		}
-
-		void AimMuzzle(RE::TESObjectREFR* a_muzzle, const RE::NiPoint3& a_from, const RE::NiPoint3& a_dir)
-		{
-			a_muzzle->SetPosition(a_from);
-			a_muzzle->data.angle = { std::asin(std::clamp(-a_dir.z, -1.0f, 1.0f)), 0.0f, std::atan2(a_dir.x, a_dir.y) };
+			if (auto projectile = g.stream.get())
+				projectile->Kill();
+			g.stream = {};
 		}
 
 		// Trigger held: shoot the chosen spell at the centre of the view.
 		void UpdateBlaster(bool a_trigger)
 		{
 			if (!a_trigger) {
-				if (g.shotStreams && g.muzzle) {  // a stream lasts only as long as its marker: end it now
-					if (auto ref = g.muzzle.get()) {
-						ref->Disable();
-						ref->SetDelete(true);
-					}
-					g.muzzle = {};
-				}
+				StopStream();
 				return;
 			}
 			if (!g.shot)
 				return;
-			const bool cast = g.fireCooldown <= 0.0;
-			if (!cast && !g.shotStreams)
+			if (g.fireCooldown > 0.0)
 				return;
-			if (cast)
-				g.fireCooldown = g.shotStreams ? 1.0 : 1.0 / std::max(0.5, GetConfig().fireRate);
+			constexpr double kStreamRefresh = 0.1;  // re-aimed this often, so a stream follows the view
+			g.fireCooldown = g.shotStreams ? kStreamRefresh : 1.0 / std::max(0.5, GetConfig().fireRate);
 
 			const Vec3 fwd = g.fm.CameraOrientation().Rotate({ 0, 1, 0 });
 			const RE::NiPoint3 dir{ static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z) };
 			g.shotFrom = ToGame(g.fm.state.pos) + dir * 60.0f;
 			g.shotDir = dir;
-			g.shotCast = g.shotCast || cast;
 			g.shotWanted = true;
 		}
 
@@ -714,33 +676,35 @@ namespace sf::drone
 		{
 			if (!std::exchange(g.shotWanted, false))
 				return;
-			const bool cast = std::exchange(g.shotCast, false);
 			const RE::NiPoint3 from = g.shotFrom, dir = g.shotDir;
 			auto player = RE::PlayerCharacter::GetSingleton();
 			if (g.phase != Phase::kFlying || !player || !g.shot || !WorldReady(from))
 				return;
-			// A fresh marker every so often, so it's never left behind in a cell that unloads.
-			constexpr float kMuzzleRange = 2000.0f;
-			auto muzzle = g.muzzle.get();
-			if (muzzle && (from - g.muzzleMade).Length() > kMuzzleRange) {
-				RetireMuzzle();
-				muzzle = nullptr;
-			}
-			if (!muzzle) {
-				auto base = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker);
-				muzzle = base ? player->PlaceObjectAtMe(base, false) : nullptr;
-				if (!muzzle)
-					return;
-				g.muzzle = muzzle->GetHandle();
-				g.muzzleMade = from;
-			}
-			AimMuzzle(muzzle.get(), from, dir);
-			if (!cast)
+			RE::BGSProjectile* projectile = nullptr;
+			for (auto effect : g.shot->effects)
+				if (effect && effect->baseEffect && !projectile)
+					projectile = effect->baseEffect->data.projectileBase;
+			if (!projectile)
 				return;
-			if (auto caster = muzzle->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant))
-				caster->CastSpellImmediate(g.shot, false, nullptr, 1.0f, false, 0.0f, player);
-			else
-				SKSE::log::warn("Blaster: marker has no magic caster");
+
+			// Launched with its own start and angles. (Casting from a marker always fired the way the
+			// marker faced when it was made: the caster's heading, not the drone's.)
+			const RE::Projectile::ProjectileRot angles{ std::asin(std::clamp(-dir.z, -1.0f, 1.0f)), std::atan2(dir.x, dir.y) };
+			RE::Projectile::LaunchData launch(projectile, player, from, angles);
+			const auto strongest = g.shot->GetCostliestEffectItem();
+			launch.spell = g.shot;
+			launch.area = strongest ? strongest->GetArea() : 0;
+			launch.castingSource = RE::MagicSystem::CastingSource::kInstant;
+			launch.useOrigin = true;
+			launch.autoAim = false;
+			if (auto cell = LoadedCellAt(from))
+				launch.parentCell = cell;  // where the drone is, not the player
+			if (g.shotStreams)
+				StopStream();
+			RE::ProjectileHandle fired{};
+			RE::Projectile::Launch(&fired, launch);
+			if (g.shotStreams)
+				g.stream = fired;
 		}
 
 		bool InFreeCamera(RE::PlayerCamera* a_cam)
@@ -1123,7 +1087,7 @@ namespace sf::drone
 				return;
 			g.phase = Phase::kEnding;
 			overlay::SetGauge({});
-			RetireMuzzle();
+			StopStream();
 			if (g.kind == Kind::kTeleport)
 				BeginLanding(a_action == EndAction::kTeleport ? a_at : ToGame(g.fm.state.pos), a_dir);
 			else
@@ -1451,7 +1415,8 @@ namespace sf::drone
 			g.checksLeft = 0;
 			g.triggerWas = false;
 			g.flown = false;
-			g.shotWanted = g.shotCast = false;
+			g.shotWanted = false;
+			g.stream = {};
 			g.recover = 0;
 			g.lastUpkeep = clock::now();
 			g.sweepFrom = start;
@@ -1563,8 +1528,6 @@ namespace sf::drone
 			const double dt = std::clamp(std::chrono::duration<double>(now - g.lastUpkeep).count(), 0.0, 0.1);
 			g.lastUpkeep = now;
 
-			if (!g_spent.empty() && now - g_spent.front().at > std::chrono::seconds(10))
-				CleanMuzzles();
 			if (const int kind = g_launch.exchange(-1); kind >= 0)
 				Launch(static_cast<Kind>(kind));
 			if (g.recover > 0)
@@ -1735,13 +1698,12 @@ namespace sf::drone
 	{
 		g_launch = -1;
 		ReleaseAutosaves();
-		g_spent.clear();
 		if (g.phase == Phase::kIdle)
 			return;
 		SKSE::log::info("Flight dropped: a save is loading");
 		overlay::SetGauge({});
 		SetPlayerHidden(false);
-		g.muzzle = {};
+		g.stream = {};
 		g.burst = false;
 		g.world = nullptr;
 		g.fallGuard = 0;
