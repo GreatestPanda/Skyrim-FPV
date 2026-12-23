@@ -14,6 +14,10 @@ namespace sf
 		enum class Kind { kNone, kButton, kAxis } kind{ Kind::kNone };
 		int index{ -1 };
 		bool invert{ false };  // axis: active when LOW instead of high
+		// Axis positions the wizard saw. On = closer to `on` than to `off`, so any position of a
+		// 2- or 3-way switch works, whichever way it rests.
+		double on{ 1.0 };
+		double off{ 0.0 };
 	};
 
 	struct AxisMap

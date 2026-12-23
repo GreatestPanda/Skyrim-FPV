@@ -172,6 +172,8 @@ namespace sf::overlay
 			const ImU32 dot = kStyles[std::clamp(g.kind, 0, 2)].fillHi;
 			Gimbal(dl, W * 0.5f - gap - half, cy, half, g.yaw, g.throttle * 2.0f - 1.0f, dot, scale);
 			Gimbal(dl, W * 0.5f + gap + half, cy, half, g.roll, g.pitch, dot, scale);
+			if (g.trigger)
+				CenteredText(dl, ImGui::GetFont(), std::max(12.0f, 18.0f * scale), W * 0.5f, cy - 9.0f * scale, dot, "TRIGGER");
 		}
 
 		// Small pilot tag in the lower-left corner while the flight HUD is up.

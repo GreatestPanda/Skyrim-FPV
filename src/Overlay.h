@@ -17,6 +17,7 @@ namespace sf::overlay
 		int kind{ 0 };               // 0 Teleport, 1 Kamikaze, 2 Blaster (title + colour)
 		float distance{ 0 };         // metres from where it was cast
 		float range{ 0 };            // its limit, or 0 for none (hides the distance meter)
+		bool trigger{ false };       // the trigger switch is on
 		std::string weapon;          // Blaster: the spell the trigger fires
 		bool showTimer{ true };      // false = unlimited flight: no time bar
 

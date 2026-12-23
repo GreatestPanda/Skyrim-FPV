@@ -121,7 +121,7 @@ choose **BLE Joystick** (the module doesn't transmit to receivers in this mode),
 1. Open **Magic → Conjuration** and equip an FPV spell (they're added when a save loads).
 2. Cast it. **The first time, a calibration wizard runs** while you hold still. Follow the prompts:
    throttle down, throttle up, left stick right, right stick forward, right stick right, then flip the
-   switch you want as your **trigger** (or wait about 7 s to skip).
+   switch you want as your **trigger**: flip it on, leave it on until it says which one it saw, then flip it off (or wait about 12 s to skip).
 3. "Radio calibrated. Fly!" means you're flying immediately, so have some throttle ready.
 
 The calibration is saved to `SkyrimFPV_Calibration.ini`, which updates never overwrite.
@@ -169,6 +169,7 @@ already started the game again.
 |---|---|
 | Crash while loading, or nothing happens | SKSE or Address Library doesn't match your game version (check the installer's output) |
 | "No radio found" when casting | Connect the radio first (USB Joystick mode or BLE paired), then cast again |
+| Wrong switch is the trigger | *TRIGGER* shows between the sticks while it's on. Set `Calibrate = 1` and redo the wizard |
 | Sticks wrong or reversed | Set `Calibrate = 1` and redo the wizard |
 | Landed for no visible reason | Run `grep Impact` on the log: each impact logs what it hit |
 | Flying through things | Look at the `World:` lines in the log (one every 5 s): they show whether the cells, physics and ground around you are loaded |

@@ -80,6 +80,12 @@ namespace sf
 				s.kind = SwitchSource::Kind::kAxis;
 				s.index = std::atoi(v.c_str() + 5);
 				s.invert = v.find(":low") != std::string::npos;
+				if (s.invert)
+					s.on = -1.0;
+				if (const auto p = v.find(":on="); p != std::string::npos)
+					s.on = std::strtod(v.c_str() + p + 4, nullptr);
+				if (const auto p = v.find(":off="); p != std::string::npos)
+					s.off = std::strtod(v.c_str() + p + 5, nullptr);
 			}
 			return s;
 		}
@@ -116,7 +122,11 @@ namespace sf
 			case SwitchSource::Kind::kButton:
 				return "button:" + std::to_string(s.index);
 			case SwitchSource::Kind::kAxis:
-				return "axis:" + std::to_string(s.index) + (s.invert ? ":low" : "");
+				{
+					char b[64];
+					std::snprintf(b, sizeof(b), "axis:%d:on=%.2f:off=%.2f", s.index, s.on, s.off);
+					return b;
+				}
 			default:
 				return "none";
 			}

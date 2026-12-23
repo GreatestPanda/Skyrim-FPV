@@ -51,6 +51,7 @@ namespace sf::drone
 			RE::NiPoint3 camPos{};
 			RE::NiMatrix3 camRot{};  // columns: right, forward, up (Skyrim camera node axes)
 			Kind kind{ Kind::kTeleport };
+			bool triggerWas{ false };
 			bool triggerReady{ false };     // the trigger has been seen off since the cast
 
 			// --- FPV Blaster ---
@@ -72,6 +73,9 @@ namespace sf::drone
 			RE::TESWorldSpace* world{ nullptr };  // remembered: an unloaded player has no cell to ask
 			bool guard{ false };        // cell states read sensibly at launch, so trust them
 			double sinceMove{ 1e9 };    // seconds since the last handover
+			bool seekGround{ false };   // still to find the ground under the landing spot
+			double checkIn{ 0 };        // after landing: time until we check they really are there
+			int checksLeft{ 0 };
 			bool landMoved{ false };    // the one real "move to" of a landing has been done
 			Vec3 lead{};                // how far ahead of the drone the player is carried (game units)
 			bool flown{ false };        // the flight already advanced this frame
@@ -210,7 +214,7 @@ namespace sf::drone
 		};
 		Calibration g_cal;
 
-		const char* CalPrompt(const Calibration& c)
+		std::string CalPrompt(const Calibration& c)
 		{
 			if (c.releasing) {
 				switch (c.step) {
@@ -218,7 +222,7 @@ namespace sf::drone
 					return "Got it. Now bring the THROTTLE back DOWN";
 				case Calibration::kFire:
 				case Calibration::kDetonate:
-					return "Got it. Flip that switch back OFF";
+					return std::format("Trigger is {} {}. Flip it back OFF", c.found >= 100 ? "button" : "axis", c.found >= 100 ? c.found - 100 : c.found);
 				default:
 					return "Got it. Let the stick return to CENTRE";
 				}
@@ -237,7 +241,7 @@ namespace sf::drone
 			case Calibration::kFire:
 				return "";
 			case Calibration::kDetonate:
-				return "Flip your TRIGGER switch (land / detonate / fire) - or wait to skip";
+				return "Flip your TRIGGER switch ON and leave it on - or wait to skip";
 			default:
 				return "Calibration saved!";
 			}
@@ -267,6 +271,14 @@ namespace sf::drone
 			}
 
 			const bool isSwitch = c.step == Calibration::kFire || c.step == Calibration::kDetonate;
+			if (isSwitch && !c.releasing && c.timer < 0.4) {
+				// Where the switches are right now is "off", even if they've moved since the wizard began.
+				for (int i = 0; i < input::kNumAxes; ++i)
+					if (!c.used[i])
+						c.rest[i] = in.axes[i];
+				c.restButtons = in.buttons;
+				return false;
+			}
 
 			if (c.releasing) {
 				bool back = true;
@@ -337,7 +349,8 @@ namespace sf::drone
 						} else {
 							s.kind = SwitchSource::Kind::kAxis;
 							s.index = best;
-							s.invert = v < c.rest[best];
+							s.on = v;
+							s.off = c.rest[best];
 						}
 						(c.step == Calibration::kFire ? c.fire : c.detonate) = s;
 						break;
@@ -352,7 +365,7 @@ namespace sf::drone
 				return false;
 			}
 
-			if (isSwitch && c.timer > 7.0 && c.found < 0) {  // skipped
+			if (isSwitch && c.timer > 12.0 && c.found < 0) {  // skipped
 				c.timer = 0;
 				c.hold = 0;
 				c.step = static_cast<Calibration::Step>(c.step + 1);
@@ -368,7 +381,7 @@ namespace sf::drone
 			case SwitchSource::Kind::kAxis:
 				if (sw.index < 0 || sw.index >= input::kNumAxes)
 					return false;
-				return sw.invert ? s.axes[sw.index] < -0.5 : s.axes[sw.index] > 0.5;
+				return std::fabs(s.axes[sw.index] - sw.on) < std::fabs(s.axes[sw.index] - sw.off);
 			default:
 				return false;
 			}
@@ -782,6 +795,28 @@ namespace sf::drone
 			}
 		}
 
+		// Effects attached to the player are separate objects: hiding the body leaves them trailing smoke.
+		void SetPlayerEffectsHidden(bool a_hidden)
+		{
+			auto lists = RE::ProcessLists::GetSingleton();
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (!lists || !player)
+				return;
+			const auto handle = player->CreateRefHandle();
+			lists->ForEachMagicTempEffect([&](RE::BSTempEffect* a_effect) {
+				auto effect = a_effect->As<RE::ReferenceEffect>();
+				if (effect && effect->target == handle) {
+					if (auto node = effect->Get3D()) {
+						if (a_hidden)
+							node->GetFlags().set(RE::NiAVObject::Flag::kHidden);
+						else
+							node->GetFlags().reset(RE::NiAVObject::Flag::kHidden);
+					}
+				}
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+		}
+
 		// Being carried through the air must never count as a fall: push the fall start far below.
 		void ClearFall()
 		{
@@ -864,6 +899,7 @@ namespace sf::drone
 		void KeepPlayerSafe(RE::PlayerCharacter* a_player)
 		{
 			SetPlayerHidden(true);
+			SetPlayerEffectsHidden(!g.burst);  // the Fire Storm they cast must be seen
 			ClearFall();
 			auto* av = a_player->AsActorValueOwner();
 			const float missing = av->GetPermanentActorValue(RE::ActorValue::kHealth) - av->GetActorValue(RE::ActorValue::kHealth);
@@ -880,17 +916,22 @@ namespace sf::drone
 				return;
 			if (auto world = player->GetWorldspace())
 				g.world = world;
-			// Carried ahead of the drone, but only ever through loaded cells.
-			const Vec3 velocity = g.fm.state.vel * kUnitsPerMeter;
-			g.lead = stream::UpdateLead(g.lead, velocity, a_dt);
-			const RE::NiPoint3 pos = LoadedPointTowards(player,
-				{ a_at.x + static_cast<float>(g.lead.x), a_at.y + static_cast<float>(g.lead.y), a_at.z - 64.0f });
+			auto tes = RE::TES::GetSingleton();
+			RE::NiPoint3 pos = g.home;  // indoors everything is loaded already: stay put
+			if (!tes || !tes->interiorCell) {
+				// Outside, ahead of the drone but only ever through loaded cells, and far above it: effects on
+				// the player (cloaks, armour smoke) stay out of view, and dragons and triggers out of reach.
+				constexpr float kCarryHeight = 8000.0f;
+				g.lead = stream::UpdateLead(g.lead, g.fm.state.vel * kUnitsPerMeter, a_dt);
+				pos = LoadedPointTowards(player,
+					{ a_at.x + static_cast<float>(g.lead.x), a_at.y + static_cast<float>(g.lead.y), a_at.z + kCarryHeight });
+			}
 			player->SetPosition(pos, true);
 			KeepPlayerSafe(player);
 			KeepPlayerInLoadedCell(player);
 		}
 
-		// Decides where the player will stand: the ground under the drone, else the last ground it saw.
+		// Decides where the player will stand: the ground under the drone.
 		void BeginLanding(RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
 		{
 			RE::NiPoint3 dest = a_at;
@@ -898,26 +939,23 @@ namespace sf::drone
 				dest = a_at - a_dir * 50.0f;  // step back out of the wall / ground
 				dest.z += 20.0f;
 			}
-			RE::NiPoint3 ground{};
-			bool found = WorldReady(dest) && FindGround(dest, ground);
-			if (!found && WorldReady(dest))  // under the terrain (it loaded after we passed): look from above
-				found = FindGround(dest + RE::NiPoint3{ 0.0f, 0.0f, 20000.0f }, ground);
-			g.landing = found ? ground : g.ground;
-			g.landing.z += 10.0f;
+			// Where it struck is where they land. UpdateLanding drops this to the ground below.
+			g.landing = dest;
+			g.seekGround = true;
 			g.landingTime = 0;
 			g.settled = 0;
-			g.landingFellBack = !found;
+			g.landingFellBack = false;
 			g.burst = false;
 			g.sinceMove = 1e9;
 			g.landMoved = false;
-			SKSE::log::info("Landing at ({:.0f}, {:.0f}, {:.0f}){}", g.landing.x, g.landing.y, g.landing.z,
-				found ? "" : " - no ground below, using the last ground seen");
+			SKSE::log::info("Landing: flight ended at ({:.0f}, {:.0f}, {:.0f})", a_at.x, a_at.y, a_at.z);
 		}
 
 		// Kamikaze and Blaster: the caster goes back to where they stood, after the Fire Storm if there is one.
 		void BeginReturn(bool a_burst, RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
 		{
 			g.landing = g.home;
+			g.seekGround = false;
 			g.landing.z += 2.0f;
 			g.landingTime = 0;
 			g.settled = 0;
@@ -975,8 +1013,11 @@ namespace sf::drone
 		{
 			ExitFreeCamera(RE::PlayerCamera::GetSingleton());
 			SetPlayerHidden(false);
+			SetPlayerEffectsHidden(false);
 			ClearFall();
 			g.fallGuard = 3.0;
+			g.checkIn = 1.2;
+			g.checksLeft = 3;
 			g.phase = Phase::kIdle;
 			ReleaseAutosaves();
 			SKSE::log::info("Landed");
@@ -1002,6 +1043,27 @@ namespace sf::drone
 			if (UpdateBurst(player, a_dt))
 				return;
 			g.landingTime += a_dt;
+
+			if (g.seekGround) {
+				constexpr double kSeekSeconds = 1.0;
+				constexpr float kAbove = 20000.0f;
+				RE::NiPoint3 ground{};
+				bool found = FindGround(g.landing, ground);
+				bool busy = g.rayBusy;
+				if (!found && !busy) {  // under the terrain (it loaded after we passed): look from above
+					found = FindGround(g.landing + RE::NiPoint3{ 0.0f, 0.0f, kAbove }, ground);
+					busy = g.rayBusy;
+				}
+				if (!found && busy && g.landingTime < kSeekSeconds)
+					return;  // physics had the world this frame; ask again
+				g.seekGround = false;
+				if (found) {
+					g.landing = ground;
+					g.landing.z += 10.0f;
+				}
+				SKSE::log::info("Landing at ({:.0f}, {:.0f}, {:.0f}){}", g.landing.x, g.landing.y, g.landing.z,
+					found ? "" : " - found no ground, using the spot itself");
+			}
 
 			// Go there through loaded cells, letting the world load along the way: no loading screen.
 			const RE::NiPoint3 step = LoadedPointTowards(player, g.landing);
@@ -1173,6 +1235,9 @@ namespace sf::drone
 				overlay::SetGauge(cg);
 				if (done) {
 					SaveCalibration(g_cal.roll, g_cal.pitch, g_cal.yaw, g_cal.throttle, g_cal.fire, g_cal.detonate);
+					const auto& tr = g_cal.detonate;
+					SKSE::log::info("Trigger switch: {} {} (on {:+.2f}, off {:+.2f})", tr.kind == SwitchSource::Kind::kButton ? "button" :
+						tr.kind == SwitchSource::Kind::kAxis ? "axis" : "none", tr.index, tr.on, tr.off);
 					SKSE::log::info("Calibrated: thr axis {} ({:.2f}..{:+.2f}) yaw {} pitch {} roll {}", g_cal.throttle.index,
 						g_cal.throttle.center, g_cal.throttle.range, g_cal.yaw.index, g_cal.pitch.index, g_cal.roll.index);
 					g.calibrating = false;
@@ -1229,6 +1294,10 @@ namespace sf::drone
 			// from the last flight must not set off a Kamikaze on top of the caster.
 			g.triggerReady = g.triggerReady || !detonate;
 			const bool trigger = detonate && g.triggerReady;
+			if (detonate != g.triggerWas) {
+				g.triggerWas = detonate;
+				SKSE::log::info("Trigger {}", detonate ? "on" : "off");
+			}
 			g.fireCooldown -= a_dt;
 			if (g.kind == Kind::kBlaster) {
 				UpdateBlaster(trigger || fire);
@@ -1291,6 +1360,7 @@ namespace sf::drone
 			gauge.secondsLeft = static_cast<float>(cfg.maxFlightSeconds - g.flightTime);
 			gauge.fraction = static_cast<float>(1.0 - g.flightTime / std::max(1.0, cfg.maxFlightSeconds));
 			gauge.armed = true;
+			gauge.trigger = detonate;
 			gauge.firing = g.kind == Kind::kBlaster && (trigger || fire);
 			if (g.kind == Kind::kBlaster && g.shot)
 				gauge.weapon = g.shot->GetName();
@@ -1378,6 +1448,8 @@ namespace sf::drone
 			g.lead = {};
 			g.sinceMove = 1e9;
 			g.fallGuard = 0;
+			g.checksLeft = 0;
+			g.triggerWas = false;
 			g.flown = false;
 			g.shotWanted = g.shotCast = false;
 			g.recover = 0;
@@ -1453,6 +1525,33 @@ namespace sf::drone
 			}
 		}
 
+		// The game can put the player back where their body last was. If they aren't where they landed,
+		// send them there again.
+		void CheckLanded(double a_dt)
+		{
+			if (g.checksLeft <= 0 || IsLoadingScreen())
+				return;
+			g.checkIn -= a_dt;
+			if (g.checkIn > 0)
+				return;
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player)
+				return;
+			constexpr float kStrayed = 1200.0f;  // more than anyone runs in the time between checks
+			const auto at = player->GetPosition();
+			const float dx = at.x - g.landing.x, dy = at.y - g.landing.y;
+			const bool strayed = std::sqrt(dx * dx + dy * dy) > kStrayed;
+			SKSE::log::info("After landing: player at ({:.0f}, {:.0f}, {:.0f}){}", at.x, at.y, at.z, strayed ? " - WRONG PLACE, moving" : "");
+			if (!strayed) {
+				g.checksLeft = 0;
+				return;
+			}
+			--g.checksLeft;
+			g.checkIn = 1.2;
+			g.fallGuard = 3.0;
+			MoveToProper(player, g.landing);
+		}
+
 		// Everything that changes the game, once a frame on the main thread. Not from SKSE tasks: those run
 		// on job threads, where moving the player or switching cameras can hang the game.
 		void Frame()
@@ -1477,9 +1576,12 @@ namespace sf::drone
 			g.flown = false;
 			if (g.phase != Phase::kIdle)
 				Upkeep(cam, dt);
-			else if (g.fallGuard > 0) {
-				g.fallGuard -= dt;
-				ClearFall();
+			else {
+				if (g.fallGuard > 0) {
+					g.fallGuard -= dt;
+					ClearFall();
+				}
+				CheckLanded(dt);
 			}
 			crash::Step("");
 		}
@@ -1643,6 +1745,7 @@ namespace sf::drone
 		g.burst = false;
 		g.world = nullptr;
 		g.fallGuard = 0;
+		g.checksLeft = 0;
 		g.phase = Phase::kIdle;
 		g.droppedByLoad = true;
 	}
