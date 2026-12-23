@@ -6,19 +6,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# --- CommonLibSSE-NG, alandtse fork (supports Skyrim 1.5.97, 1.6.x and 1.7.104) ---
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(COMMONLIB_PREBUILT OFF CACHE BOOL "" FORCE)  # we use the static CRT, so build it from source
-include(FetchContent)
-FetchContent_Declare(
-	CommonLibSSE
-	GIT_REPOSITORY https://github.com/alandtse/CommonLibVR.git
-	GIT_TAG v20.0.0
-	GIT_SHALLOW TRUE
-	GIT_SUBMODULES_RECURSE TRUE
-)
-FetchContent_MakeAvailable(CommonLibSSE)
-include("${commonlibsse_SOURCE_DIR}/cmake/CommonLibSSE.cmake")
+include(cmake/CommonLib.cmake)
 
 add_commonlibsse_plugin(
 	${PROJECT_NAME}

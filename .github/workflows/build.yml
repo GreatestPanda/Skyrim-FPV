@@ -30,22 +30,49 @@ jobs:
       - name: Generate SkyrimFPV.esp
         run: python tools/make_esp.py dist/SkyrimFPV.esp
 
-      # Keep the compiled libraries (CommonLib, vcpkg packages) between builds so only the mod
-      # itself is recompiled. Saved under a new key each run; restored from the newest match.
-      - name: Restore build cache
-        uses: actions/cache@v4
-        with:
-          path: build
-          key: build-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json', 'CMakePresets.json') }}-${{ github.sha }}
-          restore-keys: |
-            build-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json', 'CMakePresets.json') }}-
-
-      - name: Configure
+      # CommonLib is most of the build. Compile it once, keep the result, and only build the mod.
+      - name: Compiler version
+        id: msvc
         shell: pwsh
         run: |
-          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          git -C $env:VCPKG_ROOT fetch --quiet origin db20020a4860fff83f4345c0f67f24eba553b7d7
-          cmake --preset release
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17,18)" -property installationPath
+          $v = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+          "version=$v" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force .deps/vcpkg | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$PWD\.deps\vcpkg" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+
+      - name: Restore compiled CommonLib
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: .deps
+          key: deps1-${{ runner.os }}-${{ steps.msvc.outputs.version }}-${{ hashFiles('cmake/CommonLib.cmake', 'vcpkg.json', 'CMakePresets.json') }}
+
+      - name: vcpkg baseline
+        shell: pwsh
+        run: git -C $env:VCPKG_ROOT fetch --quiet origin db20020a4860fff83f4345c0f67f24eba553b7d7
+
+      - name: Compile CommonLib (only when there is no stored copy)
+        if: steps.deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -e
+          cmake --preset release -B build-deps
+          cmake --build build-deps --config Release --target CommonLibSSE
+          cmake --install build-deps/_deps/commonlibsse-build --config Release --prefix .deps/commonlib
+          ls -l .deps/commonlib/lib
+
+      # Saved right away, so a mistake in the mod's own code doesn't throw it away.
+      - name: Store compiled CommonLib
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Configure
+        run: cmake --preset release
 
       - name: Build
         run: cmake --build --preset release

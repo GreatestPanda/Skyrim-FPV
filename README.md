@@ -184,7 +184,8 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 Push to GitHub and the **Actions** workflow builds everything on Windows. It runs the flight-model tests,
 generates `SkyrimFPV.esp`, compiles `SkyrimFPV.dll` (CommonLibSSE-NG via
 [alandtse/CommonLibVR](https://github.com/alandtse/CommonLibVR) v20, which supports 1.7.104) and publishes
-the **latest** release. Cached builds take a few minutes; the very first build takes about 30.
+the **latest** release. CommonLib is compiled
+once and stored, so builds take a few minutes; the first one after a CommonLib or compiler update takes about 30.
 
 ```
 src/FlightModel.*   acro physics (pure C++, unit tested: tests/flight_test.cpp)
