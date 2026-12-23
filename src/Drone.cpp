@@ -1,6 +1,7 @@
 #include "Drone.h"
 
 #include "Config.h"
+#include "CrashTrail.h"
 #include "FlightModel.h"
 #include "Input.h"
 #include "Overlay.h"
@@ -72,10 +73,13 @@ namespace sf::drone
 			bool guard{ false };        // cell states read sensibly at launch, so trust them
 			bool trustGrid{ false };    // same for the loaded grid's centre
 			double sinceMove{ 1e9 };    // seconds since the last handover
-			bool moveQueued{ false };   // handover to do once the camera update is over
+			bool moveQueued{ false };   // handover to do in the next player update
 			RE::NiPoint3 moveTo{};
 			Vec3 lead{};                // how far ahead of the drone the player is carried (game units)
 			bool flown{ false };        // the flight already advanced this frame
+			RE::NiPoint3 sweepFrom{};   // collision has been checked up to here
+			bool rayBusy{ false };      // the last ray was skipped: physics held the world
+			int raysSkipped{ 0 };
 			RE::NiPoint3 ground{};      // last solid ground seen below; starts at the caster's feet
 			double groundTimer{ 0 };
 
@@ -88,11 +92,11 @@ namespace sf::drone
 			double fallGuard{ 0 };      // keep fall damage off for this long after landing
 
 			// --- camera recovery ---
-			clock::time_point lastCamera{};
+			clock::time_point lastUpkeep{};
 			bool droppedByLoad{ false };
 			double recover{ 0 };        // seconds left to get the normal view back after a load
 
-			// A shot asked for by the flight step, fired once the camera update is over.
+			// A shot asked for by the flight step, fired in the next player update.
 			bool shotWanted{ false };
 			bool shotCast{ false };
 			RE::NiPoint3 shotFrom{}, shotDir{};
@@ -460,12 +464,57 @@ namespace sf::drone
 			return !node || node->GetFlags().any(RE::NiAVObject::Flag::kHidden);
 		}
 
+		// Holds the physics world still for a ray cast. Never waits long: if the physics step has the
+		// world, the caller skips this frame and sweeps the whole stretch on the next one.
+		class WorldReadLock
+		{
+		public:
+			explicit WorldReadLock(RE::bhkWorld* a_world) :
+				_world(a_world)
+			{
+				constexpr std::uint32_t kWriting = RE::BSReadWriteLock::kLockWrite;
+				const auto* words = reinterpret_cast<const volatile std::uint32_t*>(&_world->worldLock);  // writer thread, state
+				const auto deadline = clock::now() + std::chrono::milliseconds(2);
+				while (words[1] & kWriting) {
+					if (words[0] == REX::W32::GetCurrentThreadId()) {
+						ok = true;  // ours already
+						return;
+					}
+					if (clock::now() > deadline)
+						return;
+					std::this_thread::yield();
+				}
+				_world->worldLock.LockForRead();
+				_held = ok = true;
+			}
+			~WorldReadLock()
+			{
+				if (_held)
+					_world->worldLock.UnlockForRead();
+			}
+			WorldReadLock(const WorldReadLock&) = delete;
+			WorldReadLock& operator=(const WorldReadLock&) = delete;
+
+			bool ok{ false };
+
+		private:
+			RE::bhkWorld* _world;
+			bool _held{ false };
+		};
+
 		// Same, but passes through the carried player and anything that isn't solid.
 		bool Raycast(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit, bool a_log = true)
 		{
 			auto world = HavokWorldAt(a_from);
+			g.rayBusy = false;
 			if (!world)
 				return false;
+			const WorldReadLock lock(world);
+			if (!lock.ok) {
+				g.rayBusy = true;
+				++g.raysSkipped;
+				return false;
+			}
 			RE::NiPoint3 from = a_from;
 			for (int i = 0; i < 12; ++i) {
 				RE::TESObjectREFR* ref = nullptr;
@@ -1054,12 +1103,10 @@ namespace sf::drone
 			auto here = LoadedCellAt(a_pos);
 			auto cell = player ? player->GetParentCell() : nullptr;
 			auto c = cell ? cell->GetCoordinates() : nullptr;
-			RE::NiPoint3 ground{};
-			const bool found = FindGround(a_pos, ground);
-			SKSE::log::info("World: drone cell ({}, {}) state {} | player cell ({}, {}) | grid ({}, {}) | physics {} | ground {}",
+			SKSE::log::info("World: drone cell ({}, {}) state {} | player cell ({}, {}) | grid ({}, {}) | physics {} | ground {:.0f} below | rays skipped {}",
 				stream::CellIndex(a_pos.x), stream::CellIndex(a_pos.y), here ? static_cast<int>(here->cellState.get()) : -1,
 				c ? c->cellX : 0, c ? c->cellY : 0, tes ? tes->currentGridX : 0, tes ? tes->currentGridY : 0,
-				HavokWorldAt(a_pos) ? "yes" : "NO", found ? std::format("{:.0f} below", a_pos.z - ground.z) : "NOT FOUND");
+				HavokWorldAt(a_pos) ? "yes" : "NO", a_pos.z - g.ground.z, g.raysSkipped);
 		}
 
 		void Tick(double a_dt)
@@ -1155,15 +1202,18 @@ namespace sf::drone
 			}
 			const RE::NiPoint3 after = ToGame(fm.state.pos);
 			RE::NiPoint3 velDir = after - before;
+			crash::Step("carry player");
 			CarryPlayer(after, a_dt);
 
 			g.groundTimer += a_dt;
 			if (g.groundTimer > 0.25) {
 				g.groundTimer = 0;
 				RE::NiPoint3 ground{};
+				crash::Step("ground ray");
 				if (WorldReady(after) && FindGround(after, ground))
 					g.ground = ground;
 			}
+			crash::Step("flight");
 			// One trigger switch: land (Teleport), detonate (Kamikaze) or fire (Blaster). A switch left on
 			// from the last flight must not set off a Kamikaze on top of the caster.
 			g.triggerReady = g.triggerReady || !detonate;
@@ -1178,20 +1228,26 @@ namespace sf::drone
 			}
 
 			if (g.flightTime > cfg.collisionGraceSeconds) {
-				// Sweep a little ahead so fast passes through thin geometry still register.
-				RE::NiPoint3 ahead = velDir;
+				// Everything since the last checked point, and a little ahead, so thin things still register.
+				RE::NiPoint3 ahead = after - g.sweepFrom;
 				if (ahead.Unitize() > 0.0f) {
 					RE::NiPoint3 hit{};
-					if (Raycast(before, after + ahead * 10.0f, hit)) {
+					crash::Step("collision ray");
+					if (Raycast(g.sweepFrom, after + ahead * 10.0f, hit)) {
 						Strike(hit, velDir);
 						return;
 					}
 				}
+				if (!g.rayBusy)
+					g.sweepFrom = after;
+				crash::Step("touching actors");
 				RE::NiPoint3 contact{};
 				if (TouchingActor(after, contact)) {
 					Strike(contact, velDir);
 					return;
 				}
+			} else {
+				g.sweepFrom = after;
 			}
 
 			if (cfg.maxFlightSeconds > 0 && g.flightTime > cfg.maxFlightSeconds) {
@@ -1315,7 +1371,10 @@ namespace sf::drone
 			g.moveQueued = false;
 			g.shotWanted = g.shotCast = false;
 			g.recover = 0;
-			g.lastCamera = clock::now();
+			g.lastUpkeep = clock::now();
+			g.sweepFrom = start;
+			g.rayBusy = false;
+			g.raysSkipped = 0;
 			// The caster is standing in a loaded cell. If the game's data doesn't say so, we're reading it
 			// wrong for this version, so carry the player without checking.
 			g.guard = CellReady(player->GetPosition());
@@ -1350,99 +1409,104 @@ namespace sf::drone
 			if (auto ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused())
 				return false;
 			g.flown = true;
+			crash::Step("flight");
 			Tick(dt);
+			crash::Step("");
 			return true;
 		}
 
-		// After the game has positioned the camera for the frame, put it where the drone is.
-		// (On 1.7 the free-camera state's GetRotation/GetTranslation aren't consulted, so this is
-		// what actually moves the view.)
-		struct PlayerCameraHook
+		void Upkeep(RE::PlayerCamera* a_cam, double a_dt)
 		{
-			static void Update(RE::PlayerCamera* a_this)
-			{
-				g.flown = false;
-				_Update(a_this);
-				// The flight normally advances in the free camera's update. If a handover has knocked us
-				// out of that camera, fly this frame from here so nothing freezes or skips.
-				if (g.phase == Phase::kFlying && !g.flown && !InFreeCamera(a_this) && !IsLoadingScreen())
-					Fly();
-				if (static bool seen = false; !std::exchange(seen, true))
-					SKSE::log::info("Camera update hook is running");
-				const auto now = clock::now();
-				const double dt = std::min(std::chrono::duration<double>(now - g.lastCamera).count(), 0.1);
-				g.lastCamera = now;
-				// Everything that changes the game happens here: on the main thread, with the camera's own
-				// update finished. SKSE tasks run on job threads, where moving the player or switching
-				// cameras can hang the game.
-				if (!g_spent.empty() && now - g_spent.front().at > std::chrono::seconds(10))
-					CleanMuzzles();
-				if (const int kind = g_launch.exchange(-1); kind >= 0)
-					Launch(static_cast<Kind>(kind));
-				if (g.recover > 0)
-					RecoverView(a_this, dt);
-				if (g.phase == Phase::kIdle) {
-					if (g.fallGuard > 0) {
-						g.fallGuard -= dt;
-						ClearFall();
-					}
-					return;
-				}
-				Upkeep(a_this, dt);
-				if (g.phase == Phase::kIdle)
-					return;
-				auto root = a_this->cameraRoot;
-				if (!root)
-					return;
-				root->local.translate = g.camPos;
-				root->local.rotate = g.camRot;
-				RE::NiUpdateData ud{};
-				root->Update(ud);
+			if (g.phase == Phase::kEnding) {
+				crash::Step("landing");
+				UpdateLanding(a_dt);
+				return;
 			}
-
-			static void Upkeep(RE::PlayerCamera* a_cam, double a_dt)
-			{
-				if (g.phase == Phase::kEnding) {
-					UpdateLanding(a_dt);
-					return;
-				}
-				if (IsLoadingScreen())
-					return;
-				if (std::exchange(g.moveQueued, false)) {
-					auto player = RE::PlayerCharacter::GetSingleton();
-					// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
-					if (player && WorldReady(g.moveTo))
-						MoveToProper(player, g.moveTo);
-				}
-				FireShot();
-				if (!InFreeCamera(a_cam))  // a handover can reset the camera
-					EnterFreeCamera(a_cam, false);
-			}
-
-			// A save was loaded mid-flight. The normal view can only come back once the player has a body.
-			static void RecoverView(RE::PlayerCamera* a_cam, double a_dt)
-			{
-				if (g.phase != Phase::kIdle || IsLoadingScreen())
-					return;
+			if (IsLoadingScreen())
+				return;
+			if (std::exchange(g.moveQueued, false)) {
 				auto player = RE::PlayerCharacter::GetSingleton();
-				if (!player || !player->Get3D(false))
-					return;
-				SetPlayerHidden(false);
-				if (InFreeCamera(a_cam)) {
-					ExitFreeCamera(a_cam);
-					g.recover -= a_dt;
-				} else {
-					SKSE::log::info("Normal view restored after loading");
-					g.recover = 0;
+				// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
+				if (player && WorldReady(g.moveTo)) {
+					crash::Step("handover");
+					MoveToProper(player, g.moveTo);
 				}
+			}
+			crash::Step("shot");
+			FireShot();
+			if (!InFreeCamera(a_cam)) {  // a handover can reset the camera
+				crash::Step("camera");
+				EnterFreeCamera(a_cam, false);
+			}
+		}
+
+		// A save was loaded mid-flight. The normal view can only come back once the player has a body.
+		void RecoverView(RE::PlayerCamera* a_cam, double a_dt)
+		{
+			if (g.phase != Phase::kIdle || IsLoadingScreen())
+				return;
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player || !player->Get3D(false))
+				return;
+			SetPlayerHidden(false);
+			if (InFreeCamera(a_cam)) {
+				ExitFreeCamera(a_cam);
+				g.recover -= a_dt;
+			} else {
+				SKSE::log::info("Normal view restored after loading");
+				g.recover = 0;
+			}
+		}
+
+		// Everything that changes the game, once a frame on the main thread. Not from SKSE tasks: those run
+		// on job threads, where moving the player or switching cameras can hang the game.
+		void Frame()
+		{
+			auto cam = RE::PlayerCamera::GetSingleton();
+			if (!cam)
+				return;
+			const auto now = clock::now();
+			const double dt = std::clamp(std::chrono::duration<double>(now - g.lastUpkeep).count(), 0.0, 0.1);
+			g.lastUpkeep = now;
+
+			if (!g_spent.empty() && now - g_spent.front().at > std::chrono::seconds(10))
+				CleanMuzzles();
+			if (const int kind = g_launch.exchange(-1); kind >= 0)
+				Launch(static_cast<Kind>(kind));
+			if (g.recover > 0)
+				RecoverView(cam, dt);
+			// The flight normally advances in the free camera's update. If a handover has knocked us out of
+			// that camera, fly this frame from here so nothing freezes or skips.
+			if (g.phase == Phase::kFlying && !g.flown && !InFreeCamera(cam) && !IsLoadingScreen())
+				Fly();
+			g.flown = false;
+			if (g.phase != Phase::kIdle)
+				Upkeep(cam, dt);
+			else if (g.fallGuard > 0) {
+				g.fallGuard -= dt;
+				ClearFall();
+			}
+			crash::Step("");
+		}
+
+		// The player's own update: runs every frame in every camera. (PlayerCamera's update looks like the
+		// natural place, but on 1.7.104 the game doesn't call it through the vtable.)
+		struct PlayerHook
+		{
+			static void Update(RE::PlayerCharacter* a_this, float a_delta)
+			{
+				_Update(a_this, a_delta);
+				if (static bool seen = false; !std::exchange(seen, true))
+					SKSE::log::info("Player update hook is running");
+				Frame();
 			}
 
 			static inline REL::Relocation<decltype(Update)> _Update;
 
 			static void Install()
 			{
-				REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCamera[0] };
-				_Update = vtbl.write_vfunc(0x2, Update);
+				REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
+				_Update = vtbl.write_vfunc(0xAD, Update);
 			}
 		};
 
@@ -1454,7 +1518,19 @@ namespace sf::drone
 					_Update(a_this, a_next);
 					return;
 				}
-				if (g.phase == Phase::kEnding)
+				// Backup: if the player's update has stopped, keep the flight or landing alive from here.
+				if (clock::now() - g.lastUpkeep > std::chrono::milliseconds(250)) {
+					if (static bool told = false; !std::exchange(told, true))
+						SKSE::log::warn("Player update stalled; driving the flight from the camera");
+					Frame();
+				}
+				if (g.phase == Phase::kEnding) {  // hold the view where the flight ended
+					Apply(a_this);
+					_Update(a_this, a_next);
+					Apply(a_this);
+					return;
+				}
+				if (g.phase != Phase::kFlying)
 					return;
 
 				if (!Fly())
@@ -1512,7 +1588,7 @@ namespace sf::drone
 
 	namespace
 	{
-		// The camera update normally takes the launch within a frame. If it hasn't after a moment, launch
+		// The player update normally takes the launch within a frame. If it hasn't after a moment, launch
 		// from here so a cast is never silently lost.
 		void LaunchIfStillWaiting()
 		{
@@ -1522,7 +1598,7 @@ namespace sf::drone
 					return;
 				SKSE::GetTaskInterface()->AddTask([]() {
 					if (const int kind = g_launch.exchange(-1); kind >= 0) {
-						SKSE::log::warn("Camera update did not take the launch; launching from a task");
+						SKSE::log::warn("Player update did not take the launch; launching from a task");
 						Launch(static_cast<Kind>(kind));
 					}
 				});
@@ -1533,8 +1609,8 @@ namespace sf::drone
 	void InstallHooks()
 	{
 		FreeCameraHooks::Install();
-		PlayerCameraHook::Install();
-		SKSE::log::info("Camera hooks installed");
+		PlayerHook::Install();
+		SKSE::log::info("Hooks installed");
 		if (auto window = RE::BSGraphics::Renderer::GetCurrentRenderWindow(); window && window->swapChain) {
 			overlay::Install(window->swapChain, RE::BSGraphics::Renderer::GetDevice());
 			SKSE::log::info("Flight gauge overlay installed");
@@ -1551,7 +1627,7 @@ namespace sf::drone
 
 	void RequestLaunch(Kind a_kind)
 	{
-		g_launch = static_cast<int>(a_kind);  // picked up after the next camera update
+		g_launch = static_cast<int>(a_kind);  // picked up by the next player update
 		LaunchIfStillWaiting();
 	}
 

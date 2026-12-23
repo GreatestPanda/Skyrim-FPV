@@ -162,7 +162,7 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 - Steam Deck: `~/.local/share/Steam/steamapps/compatdata/489830/pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE/SkyrimFPV.log`
 - Windows: `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimFPV.log`
 
-The session before is kept next to it as `SkyrimFPV.previous.log`. After a crash, send that one if you have
+Next to it: `SkyrimFPV.previous.log` (the session before) and `SkyrimFPV.crash.log` (where a crash happened). After a crash, send that one if you have
 already started the game again.
 
 | Problem | Fix |
@@ -199,6 +199,7 @@ src/Drone.*         camera takeover, carrying the player, impacts, calibration w
 src/Overlay.*       Dear ImGui HUD: title, stick gimbals, prompts
 src/Plugin.cpp      SKSE entry, spell-cast events
 src/Config.*        INI + calibration file
+src/CrashTrail.*    writes SkyrimFPV.crash.log when the game crashes
 tools/make_esp.py   generates SkyrimFPV.esp (no Creation Kit needed)
 tools/install-steamdeck.sh / install-windows.ps1   installers
 ```

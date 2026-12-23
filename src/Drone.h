@@ -24,7 +24,7 @@ namespace sf::drone
 	void SetOwnSpells(std::vector<RE::SpellItem*> a_spells);
 	// What the Blaster fires when the other hand holds nothing usable (default: vanilla Ice Spike).
 	void SetIceSpell(RE::SpellItem* a_spell);
-	// Launches after the next camera update (safe to call from event sinks).
+	// Launches in the next player update (safe to call from event sinks).
 	void RequestLaunch(Kind a_kind);
 	// A save being loaded mid-flight ends the flight: nothing from the old game may be touched again.
 	void OnLoadStart();

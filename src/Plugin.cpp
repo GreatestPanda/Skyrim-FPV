@@ -1,5 +1,6 @@
 // Skyrim FPV - SKSE plugin entry point.
 #include "Config.h"
+#include "CrashTrail.h"
 #include "Drone.h"
 #include "Input.h"
 
@@ -41,6 +42,7 @@ namespace
 		// Keep the last session's log: after a crash or freeze, that's the one that matters.
 		std::error_code ec;
 		std::filesystem::rename(path, *dir / "SkyrimFPV.previous.log", ec);
+		sf::crash::Install((*dir / "SkyrimFPV.crash.log").string());
 		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
 		auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
 		log->set_level(spdlog::level::info);
