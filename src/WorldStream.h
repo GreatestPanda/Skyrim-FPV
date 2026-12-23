@@ -1,9 +1,10 @@
 #pragma once
-// Decides where to carry the hidden player so the world loads ahead of the drone.
+// Decides where to carry the hidden player during a flight.
 // Pure C++ with no game dependencies so it can be unit-tested on any platform.
 //
-// Skyrim only has collision in the cells around the player (5x5 by default). The player is carried
-// ahead of the drone, in the direction it's flying, so new cells start loading earlier.
+// Skyrim only has collision in the cells it has loaded: 5x5, around the camera while the free camera is
+// in use. The player goes along in the drone's own cell. In a different one, the game keeps redrawing the
+// distant land around two places at once, and once the player's cell unloads the game can crash.
 // Nothing in here may ever change the drone's own motion: flight is never slowed, held or nudged.
 
 #include "FlightModel.h"
@@ -13,36 +14,14 @@
 
 namespace sf::stream
 {
-	constexpr double kCellSize = 4096.0;         // game units
-	constexpr double kRecenterOvershoot = 1024;  // units past the centre cell before we recentre
-	constexpr double kLeadSeconds = 2.0;
-	constexpr double kMaxLead = kCellSize;       // further ahead would unload the cells around the drone
-	constexpr double kLeadSmoothing = 0.6;       // s; flips and rolls must not swing the loaded area about
+	constexpr double kCellSize = 4096.0;  // game units
 
 	inline int CellIndex(double a_coord) { return static_cast<int>(std::floor(a_coord / kCellSize)); }
 
-	// How far (game units) a point lies outside a cell; 0 when inside it.
-	inline double Overshoot(double a_x, double a_y, int a_cellX, int a_cellY)
-	{
-		const auto axis = [](double p, int c) {
-			const double lo = c * kCellSize;
-			return std::max({ lo - p, p - (lo + kCellSize), 0.0 });
-		};
-		return std::max(axis(a_x, a_cellX), axis(a_y, a_cellY));
-	}
-
-	// Horizontal lead, smoothed. All in game units.
-	inline Vec3 UpdateLead(const Vec3& a_lead, const Vec3& a_velocity, double a_dt)
-	{
-		Vec3 want{ a_velocity.x * kLeadSeconds, a_velocity.y * kLeadSeconds, 0 };
-		if (const double len = want.Length(); len > kMaxLead)
-			want = want * (kMaxLead / len);
-		return a_lead + (want - a_lead) * (1.0 - std::exp(-a_dt / kLeadSmoothing));
-	}
-
-	// Where to carry the player: as close to a_target as possible without leaving loaded cells,
-	// searching back towards where the player already is. Moving inside the loaded area needs no
-	// loading screen, and each move shifts that area towards the drone.
+	// Where to carry the player: as close to a_target as possible without leaving loaded cells, searching
+	// back towards where the player already is. Moving inside the loaded area needs no loading screen.
+	// If not even that is loaded any more, along to a_target: that's where the game is loading now, and
+	// what's left behind it throws away.
 	template <class Ready>
 	Vec3 Anchor(const Vec3& a_player, const Vec3& a_target, Ready&& a_ready)
 	{
@@ -53,6 +32,6 @@ namespace sf::stream
 			if (a_ready(p))
 				return p;
 		}
-		return { a_player.x, a_player.y, a_target.z };
+		return a_target;
 	}
 }

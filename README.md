@@ -1,4 +1,4 @@
-# Skyrim-FPV — SlowBlinkFPV
+# Skyrim FPV by SlowBlinkFPV
 
 Fly through Skyrim like an FPV drone, with a real **ExpressLRS / EdgeTX radio** (USB or Bluetooth) and
 Uncrashed-style acro physics. Works on **Steam Deck** and **Windows**.
@@ -11,20 +11,22 @@ Three Conjuration spells, all **free to cast**:
 | **FPV Kamikaze** | 300 m | Detonate: **Fire Storm** | Fire Storm. Also goes off if it leaves its range |
 | **FPV Blaster** | 300 m | Fire the spell in your **other hand** (hold to keep firing) | The flight ends, no explosion |
 
-- **You travel with the drone**, hidden and unhurt, so the world loads as you fly. After Kamikaze and
-  Blaster you're back where you cast from.
+- **You travel with the drone**, hidden and unhurt, so the world loads as you fly, as far as you like. After
+  Kamikaze and Blaster you're back where you cast from.
+- **The drone never waits** for the world to load. It flies on, and the world catches up.
 - **Blaster ammo:** any aimed spell works. Anything that can't be shot from a drone (bound weapons,
   summons, wards, cloaks, runes, healing yourself, or no spell at all) is replaced by **Ice Spike**.
 - **Acro flight model:** Betaflight rates (copy yours from Betaflight or Uncrashed), thrust, drag,
   motor lag and camera uptilt.
 - **Contact only:** a flight ends when it touches terrain, buildings, rocks, trees, props, water or a
   creature. It flies straight through invisible walls, trigger zones and collision boxes.
-- **HUD in Skyrim's style:** the spell's name and a **distance meter** under the compass, live **stick gimbals** so people watching
-  can see your inputs, and a small *SlowBlinkFPV* tag.
+- **HUD in Skyrim's style:** the spell's name and a **distance meter** under the compass, live **stick
+  gimbals** so people watching can see your inputs, and a small *SlowBlinkFPV* tag.
 - **Calibration wizard:** maps any radio on your first cast, with no config editing.
+- **Offline and free:** no accounts, no downloads while you play, nothing sent anywhere.
 
-> **Status:** early and actively developed. Built for **Skyrim 1.7.104 (Steam)**.
-> Use the newest build from [Releases](../../releases/latest).
+> Built for **Skyrim 1.7.104 (Steam)**. The installers below always fetch the
+> [newest build](../../releases/latest).
 >
 > Also have [Spectral Fairy](https://github.com/GreatestPanda/spectral-fairy) installed? Use one or the
 > other, not both: they both take over the camera.
@@ -44,7 +46,12 @@ Three Conjuration spells, all **free to cast**:
 
 ## Install on Steam Deck
 
-Do the setup in **Desktop Mode** (Steam button → Power → Switch to Desktop). Play in **Gaming Mode** as normal afterwards.
+**Already have SKSE and Address Library?** This is all, for installing and for every update:
+```
+curl -fsSL https://raw.githubusercontent.com/GreatestPanda/Skyrim-FPV/main/tools/install-steamdeck.sh | bash
+```
+
+**Starting from nothing:** do the setup in **Desktop Mode** (Steam button → Power → Switch to Desktop). Play in **Gaming Mode** as normal afterwards.
 
 1. **Run Skyrim once** from Steam, to the main menu, then quit.
 2. **SKSE:** download it (Manual download) and extract it in `~/Downloads`. Then in Konsole
@@ -64,7 +71,7 @@ Do the setup in **Desktop Mode** (Steam button → Power → Switch to Desktop).
    curl -fsSL https://raw.githubusercontent.com/GreatestPanda/Skyrim-FPV/main/tools/install-steamdeck.sh | bash
    ```
    It finds Skyrim (internal drive or SD card), installs the mod, enables the plugin, makes Steam's **Play**
-   button start SKSE, and checks SKSE and Address Library. Every line should end in a green ✓.
+   button start SKSE, and checks SKSE and Address Library. Every line should start with a green ✓.
 5. Switch to **Gaming Mode** and press **Play**.
 
 Deck tips:
@@ -72,6 +79,8 @@ Deck tips:
 - Open Skyrim's console in Gaming Mode with **Steam + X** (on-screen keyboard, `~` key).
 - Character name box won't confirm? Press **Steam + X** and hit **Enter** on the on-screen keyboard.
 - If Steam updates Skyrim or you verify its files, run the installer again.
+- Updating keeps your radio calibration and every setting you've changed.
+- To remove the mod: the same command with `| bash -s -- uninstall` at the end instead of `| bash`.
 
 ---
 
@@ -88,6 +97,9 @@ Deck tips:
    It installs the mod, enables the plugin, checks SKSE and Address Library, and adds a
    **"Skyrim (SKSE)"** desktop shortcut.
 4. **Start the game from that shortcut** (or `skse64_loader.exe`).
+
+Run step 3 again to update: your radio calibration and the settings you've changed are kept. To remove the mod,
+see the top of [install-windows.ps1](tools/install-windows.ps1).
 
 ### Option B: Mod Organizer 2 or Vortex
 Download **SkyrimFPV.zip** from [Releases](../../releases/latest) and install it as a mod (MO2: *Install a new
@@ -119,12 +131,13 @@ choose **BLE Joystick** (the module doesn't transmit to receivers in this mode),
 ## First flight: calibration
 
 1. Open **Magic → Conjuration** and equip an FPV spell (they're added when a save loads).
-2. Cast it. **The first time, a calibration wizard runs** while you hold still. Follow the prompts:
-   throttle down, throttle up, left stick right, right stick forward, right stick right, then flip the
-   switch you want as your **trigger**: flip it on, leave it on until it says which one it saw, then flip it off (or wait about 12 s to skip).
+2. Cast it. **The first time, a calibration wizard runs** while the drone holds still. Follow the prompts:
+   throttle down, throttle up, left stick right, right stick forward, right stick right. Then flip the switch
+   you want as your **trigger** on, leave it on until it says which one it saw, and flip it off. (No trigger?
+   Wait 12 seconds to skip.)
 3. "Radio calibrated. Fly!" means you're flying immediately, so have some throttle ready.
 
-The calibration is saved to `SkyrimFPV_Calibration.ini`, which updates never overwrite.
+The calibration is saved to `SkyrimFPV_Calibration.ini`, which updates never touch.
 To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 
 ### Controls (Mode 2)
@@ -136,11 +149,14 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 | Right stick ←→ | Roll |
 | Trigger switch | Teleport: land below you. Kamikaze: detonate. Blaster: fire |
 
+A trigger that's already on when you cast doesn't count until you've flipped it off once, so a switch left on
+from the last flight never sets off a Kamikaze in your face.
+
 ---
 
 ## Settings
 
-`Data/SKSE/Plugins/SkyrimFPV.ini`. Highlights:
+`Data/SKSE/Plugins/SkyrimFPV.ini`. Changes count the next time the game starts, and updates keep them. Highlights:
 
 | Section | Key | Default | What |
 |---|---|---|---|
@@ -152,6 +168,7 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 | `[Spell]` | `WeaponRangeMeters` | 300 | Range of Kamikaze and Blaster |
 | `[Spell]` | `BlasterFireRate` | 4 | Shots per second |
 | `[Spell]` | `GiveSpellOnLoad` | 1 | Add the FPV spells when a save loads |
+| `[Camera]` | `RollView` | 1 | The picture leans with the drone. 0 = level horizon |
 | `[Camera]` | `ShowSticks` | 1 | Stick gimbals on screen |
 
 ---
@@ -162,47 +179,65 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 - Steam Deck: `~/.local/share/Steam/steamapps/compatdata/489830/pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE/SkyrimFPV.log`
 - Windows: `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimFPV.log`
 
-Next to it: `SkyrimFPV.previous.log` (the session before) and `SkyrimFPV.crash.log` (where a crash happened). After a crash, send that one if you have
-already started the game again.
+Next to it: `SkyrimFPV.previous.log` (the session before, so it survives a restart after a crash) and
+`SkyrimFPV.crash.log` (where a crash happened). [Open an issue](../../issues) with those if something goes wrong.
+On Steam Deck, this shows the end of all of them:
+```
+find ~/.local/share/Steam/steamapps /run/media -name 'SkyrimFPV*.log' -exec tail -n 40 {} + 2>/dev/null
+```
 
 | Problem | Fix |
 |---|---|
 | Crash while loading, or nothing happens | SKSE or Address Library doesn't match your game version (check the installer's output) |
 | "No radio found" when casting | Connect the radio first (USB Joystick mode or BLE paired), then cast again |
+| "Waiting for your radio" | It's connected but silent. Move a stick; if nothing happens, reconnect it |
+| The trigger does nothing | Flip it off once: it doesn't count if it was already on when you cast |
 | Wrong switch is the trigger | *TRIGGER* shows between the sticks while it's on. Set `Calibrate = 1` and redo the wizard |
 | Sticks wrong or reversed | Set `Calibrate = 1` and redo the wizard |
 | Landed for no visible reason | Run `grep Impact` on the log: each impact logs what it hit |
-| Flying through things | Look at the `World:` lines in the log (one every 5 s): they show whether the cells, physics and ground around you are loaded |
-| View mirrored | `[Camera] InvertCameraQuat = 1` |
+| Flying through things | Look at the `World:` lines in the log (one every 5 s): state 7 means the area under the drone was loaded |
 
 ## Known limitations
-- The view follows pitch and yaw, but **not roll** yet.
-- Skyrim only has collision in the area it has loaded. The mod loads ahead of you and never slows or stops
-  your flight, so if your drive or CPU can't keep up you may briefly pass through things.
-- Autosave is off while you fly. Don't quicksave mid-flight: that save would load you in the air with no body.
+- Skyrim only has collision in the area it has loaded around you. The mod never slows or stops your flight for
+  it, so if your drive can't keep up you may briefly pass through things.
+- You can't save while flying: such a save would load you in the air with no body. Saving is back when you land.
 - Walled cities such as Whiterun are their own small worlds. Launch outside the gates for long flights.
+- Not on horseback.
 
 ---
 
 ## Building from source
 
-Push to GitHub and the **Actions** workflow builds everything on Windows. It runs the flight-model tests,
-generates `SkyrimFPV.esp`, compiles `SkyrimFPV.dll` (CommonLibSSE-NG via
-[alandtse/CommonLibVR](https://github.com/alandtse/CommonLibVR) v20, which supports 1.7.104) and publishes
-the **latest** release. CommonLib is compiled
-once and stored, so builds take a few minutes; the first one after a CommonLib or compiler update takes about 30.
+Push to GitHub and the [workflow](.github/workflows/build.yml) does everything: it runs the tests, generates
+`SkyrimFPV.esp`, compiles `SkyrimFPV.dll` on Windows (with
+[alandtse/CommonLibVR](https://github.com/alandtse/CommonLibVR) v20, which supports 1.7.104) and publishes the
+**latest** release. CommonLib is compiled once and stored, so builds take a few minutes; the first one after a
+CommonLib or compiler update takes about 30.
 
 ```
-src/FlightModel.*   acro physics (pure C++, unit tested: tests/flight_test.cpp)
-src/WorldStream.h   loads the world ahead of the drone (pure C++, same tests)
-src/Input.*         DirectInput radio input
-src/Drone.*         camera takeover, carrying the player, impacts, calibration wizard
-src/Overlay.*       Dear ImGui HUD: title, stick gimbals, prompts
-src/Plugin.cpp      SKSE entry, spell-cast events
-src/Config.*        INI + calibration file
-src/CrashTrail.*    writes SkyrimFPV.crash.log when the game crashes
-tools/make_esp.py   generates SkyrimFPV.esp (no Creation Kit needed)
-tools/install-steamdeck.sh / install-windows.ps1   installers
+src/Plugin.*        SKSE entry point, spells
+src/Hooks.*         where the game calls the mod
+src/Drone.*         a flight from launch to landing
+src/View.*          the camera, and giving the view back afterwards
+src/Caster.*        carrying the hidden player along and putting them down
+src/World.*         cells, collision rays, creatures
+src/Blaster.*       shooting the other hand's spell
+src/Overlay.*       the on-screen display (Dear ImGui)
+src/Input.*         finding and reading the radio (DirectInput)
+src/Config.*        settings and calibration files
+src/CrashTrail.*    SkyrimFPV.crash.log
+src/FlightModel.*  Calibration.*  Controls.h  Timing.h  Trigger.h  WorldStream.h
+                    physics, wizard, sticks, frame timing: plain C++ without the game
+tests/              flight_test, radio_test, input_test, settings_test, both installers, and
+                    game_test: whole flights in a stand-in for Skyrim (tests/fakegame)
+tools/              make_esp.py (no Creation Kit needed), make_font.py, the installers
 ```
+
+## License
+
+[GPL-3.0-or-later](LICENSE) with a [modding exception](EXCEPTIONS.md), like the CommonLibSSE NG library it's built
+on: use it, change it and share it, as long as you share your version's source the same way.
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists the other work in it. Skyrim itself belongs to Bethesda;
+this is a fan-made mod and not affiliated with them.
 
 Sister project: [Spectral Fairy](https://github.com/GreatestPanda/spectral-fairy) (Fire, Ice and Lightning fairies).

@@ -104,6 +104,9 @@ namespace sf
 	double BetaflightRate(double stick, const Rates& r);
 	double ApplyThrottleCurve(double t, double mid, double expo);
 
+	// Looking along a direction with the horizon level.
+	Quat LookAlong(const Vec3& direction);
+
 	class FlightModel
 	{
 	public:
@@ -112,15 +115,15 @@ namespace sf
 		bool armed{ false };
 
 		void Reset(const Vec3& posM, double yawRadRH);
-		// Advances the simulation by dt seconds using fixed internal sub-steps.
+		// Advances the simulation by exactly dt seconds (at most kLongestFrame), in sub-steps of at most kSubStep.
 		void Step(const Sticks& in, double dt);
 		// Orientation of the FPV camera (body orientation pitched up by the camera uptilt).
 		Quat CameraOrientation() const;
 
 		static constexpr double kSubStep = 1.0 / 500.0;
+		static constexpr double kLongestFrame = 0.25;  // anything longer is a pause, not a slow frame
 
 	private:
 		void Integrate(const Sticks& in, double h);
-		double _accum{ 0 };
 	};
 }

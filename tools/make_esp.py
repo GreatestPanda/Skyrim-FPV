@@ -16,12 +16,7 @@ import sys
 
 FORM_VERSION = 44
 MASTER = "Skyrim.esm"
-MGEF_ID = 0x01000800
-SPEL_ID = 0x01000801
-NPC_ID = 0x01000802     # SlowBlink
-GLOB_ID = 0x01000803    # SkyrimFPVSlowBlinkPlaced (saved in the savegame)
-KHAJIIT_RACE = 0x00013745
-TEMPLATE_NPC = 0x0001B1D1  # Ma'dran: male Khajiit with FaceGen, used for looks + voice only
+AUTHOR = "SlowBlinkFPV"
 ETYP_EITHER_HAND = 0x00013F44  # Skyrim.esm EitherHand equip slot
 
 # (key, mgef id, spel id, name, description)
@@ -138,44 +133,9 @@ def spel(form_id, mgef_id, key, name, desc) -> bytes:
     return record("SPEL", form_id, body)
 
 
-def glob() -> bytes:
-    body = (sub("EDID", zstr("SkyrimFPVSlowBlinkPlaced"))
-            + sub("FNAM", b"s")
-            + sub("FLTV", struct.pack("<f", 0.0)))
-    return record("GLOB", GLOB_ID, body)
-
-
-def npc() -> bytes:
-    # ACBS: flags, magicka off, stamina off, level, calcMin, calcMax, speedMult, disposition,
-    #       template flags, health off, bleedout override
-    acbs_flags = 0x02 | 0x20          # Essential | Unique
-    template_flags = 0x0001 | 0x0002 | 0x0100  # Use Traits (face/voice/race) | Use Stats | Use Inventory
-    acbs = struct.pack("<IhhhHHHhHhH", acbs_flags, 0, 0, 5, 1, 0, 100, 50, template_flags, 0, 0)
-    assert len(acbs) == 24
-    # AIDT: aggression 0 (unaggressive), confidence 2 (average), energy 50, morality 3 (none),
-    #       mood 0, assistance 0, aggro radius off, pad, warn, warn/attack, attack
-    aidt = struct.pack("<BBBBBBBBIII", 0, 2, 50, 3, 0, 0, 0, 0, 0, 0, 0)
-    assert len(aidt) == 20
-    dnam = b"\x00" * 52  # skills/health come from the template (Use Stats)
-    body = (sub("EDID", zstr("SkyrimFPVSlowBlink"))
-            + sub("OBND", struct.pack("<6h", -22, -14, 0, 22, 14, 128))
-            + sub("ACBS", acbs)
-            + sub("TPLT", struct.pack("<I", TEMPLATE_NPC))
-            + sub("RNAM", struct.pack("<I", KHAJIIT_RACE))
-            + sub("AIDT", aidt)
-            + sub("FULL", zstr("SlowBlink"))
-            + sub("SHRT", zstr("SlowBlink"))
-            + sub("DATA", b"")
-            + sub("DNAM", dnam)
-            + sub("NAM6", struct.pack("<f", 1.0))
-            + sub("NAM7", struct.pack("<f", 40.0))
-            + sub("NAM8", struct.pack("<I", 2)))
-    return record("NPC_", NPC_ID, body)
-
-
 def tes4(num_records: int, next_id: int) -> bytes:
     body = (sub("HEDR", struct.pack("<fII", 1.71, num_records, next_id))
-            + sub("CNAM", zstr("Riley"))
+            + sub("CNAM", zstr(AUTHOR))
             + sub("SNAM", zstr("SlowBlinkFPV - fly through Skyrim FPV-style with an ELRS radio. Requires SkyrimFPV.dll (SKSE)."))
             + sub("MAST", zstr(MASTER))
             + sub("DATA", struct.pack("<Q", 0)))
@@ -183,7 +143,7 @@ def tes4(num_records: int, next_id: int) -> bytes:
 
 
 def build() -> bytes:
-    # Top-level groups must follow Bethesda's order: GLOB, ..., MGEF, ..., SPEL, ..., NPC_
+    # Top-level groups must follow Bethesda's order: MGEF before SPEL
     mgefs = b"".join(mgef(m, k, n, d) for k, m, s_, n, d in SPELLS)
     spels = b"".join(spel(s_, m, k, n, d) for k, m, s_, n, d in SPELLS)
     groups = group("MGEF", mgefs) + group("SPEL", spels)

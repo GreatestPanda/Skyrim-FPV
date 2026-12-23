@@ -1,13 +1,15 @@
-# Builds SkyrimFPV.dll on GitHub's Windows runners, so you don't need a Windows PC.
-# Push this repo to GitHub, open the Actions tab, and download the "SkyrimFPV" artifact.
+# Tests the mod, builds SkyrimFPV.dll on GitHub's Windows machines, and publishes the "latest" release that the
+# installers download. No Windows PC needed: push to main and wait a few minutes.
 name: build
 
 on:
   push:
+    branches: ["**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # One build at a time, so two pushes never race to publish the release.
 concurrency:
@@ -15,17 +17,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Flight model, frame timing, world loading
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -Isrc -Itests tests/flight_test.cpp src/FlightModel.cpp -o flight_test
+          ./flight_test
+
+      - name: Radio, calibration, trigger
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -Isrc -Itests tests/radio_test.cpp src/Calibration.cpp -o radio_test
+          ./radio_test
+
+      - name: Whole flights, in a stand-in for Skyrim
+        run: |
+          g++ -std=c++23 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Wno-unused-parameter \
+            -include tests/fakegame/Clock.h -Itests/fakegame -Isrc -Itests tests/game_test.cpp \
+            src/{Blaster,Calibration,Caster,Drone,FlightModel,Hooks,View,World}.cpp -o game_test
+          ./game_test
+          ./game_test --own-view
+
+      - name: Steam Deck installer
+        run: |
+          shellcheck tools/install-steamdeck.sh tests/install_test.sh
+          bash tests/install_test.sh
+
+  build:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
 
-      - name: Flight model unit tests
+      - name: Settings and calibration files
         shell: bash
         run: |
-          g++ -std=c++20 -O2 -Isrc tests/flight_test.cpp src/FlightModel.cpp -o flight_test.exe || \
-          (cl /std:c++20 /EHsc /O2 /Isrc tests/flight_test.cpp src/FlightModel.cpp /Fe:flight_test.exe)
-          ./flight_test.exe
+          g++ -std=c++20 -O2 -static -Wall -Wextra -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Isrc -Itests tests/settings_test.cpp src/Config.cpp src/FlightModel.cpp -o settings_test.exe
+          ./settings_test.exe dist/SKSE/Plugins/SkyrimFPV.ini
+
+      - name: Finding and reading the radio
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -static -Wall -Wextra -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Isrc -Itests tests/input_test.cpp src/Input.cpp -ldinput8 -ldxguid -o input_test.exe
+          ./input_test.exe
+
+      - name: Windows installer
+        shell: powershell
+        run: ./tests/install_test.ps1
 
       - name: Generate SkyrimFPV.esp
         run: python tools/make_esp.py dist/SkyrimFPV.esp
@@ -38,13 +77,14 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17,18)" -property installationPath
           $v = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
           "version=$v" >> $env:GITHUB_OUTPUT
+          "DUMPBIN=$vs\VC\Tools\MSVC\$v\bin\Hostx64\x64\dumpbin.exe" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Force .deps/vcpkg | Out-Null
           "VCPKG_DEFAULT_BINARY_CACHE=$PWD\.deps\vcpkg" >> $env:GITHUB_ENV
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
 
       - name: Restore compiled CommonLib
         id: deps
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .deps
           key: deps1-${{ runner.os }}-${{ steps.msvc.outputs.version }}-${{ hashFiles('cmake/CommonLib.cmake', 'vcpkg.json', 'CMakePresets.json') }}
@@ -66,7 +106,7 @@ jobs:
       # Saved right away, so a mistake in the mod's own code doesn't throw it away.
       - name: Store compiled CommonLib
         if: steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .deps
           key: ${{ steps.deps.outputs.cache-primary-key }}
@@ -77,23 +117,61 @@ jobs:
       - name: Build
         run: cmake --build --preset release
 
-      - uses: actions/upload-artifact@v5
+      # SKSE finds a plugin by these two names, and Proton has no Visual C++ runtime to load one with.
+      - name: Check the plugin
+        shell: pwsh
+        run: |
+          $info = (& $env:DUMPBIN /nologo /exports /dependents dist/SKSE/Plugins/SkyrimFPV.dll) -join "`n"
+          $info
+          foreach ($name in "SKSEPlugin_Load", "SKSEPlugin_Version") { if ($info -notmatch "\b$name\b") { throw "$name is missing" } }
+          if ($info -match "(?i)\b(msvcp|vcruntime|ucrtbase|api-ms-win-crt)\S*\.dll") { throw "It needs $($Matches[0])" }
+
+      - name: Add the licenses
+        shell: bash
+        run: |
+          cp LICENSE dist/SKSE/Plugins/SkyrimFPV.LICENSE.txt
+          cp THIRD-PARTY-NOTICES.txt dist/SKSE/Plugins/SkyrimFPV.THIRD-PARTY-NOTICES.txt
+
+      - uses: actions/upload-artifact@v6
         with:
           name: SkyrimFPV
           path: dist/
+          if-no-files-found: error
 
-      - name: Publish as the "latest" release (public download for the Steam Deck installer)
-        if: github.ref == 'refs/heads/main'
-        shell: pwsh
+      # Tells which function an address in someone's SkyrimFPV.crash.log belongs to
+      - uses: actions/upload-artifact@v6
+        with:
+          name: SkyrimFPV-map
+          path: build/Release/SkyrimFPV.map
+          retention-days: 90
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [tests, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: SkyrimFPV
+          path: dist
+
+      - name: Publish as the "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          python -c "import shutil; shutil.make_archive('SkyrimFPV', 'zip', 'dist')"
-          gh release view latest *> $null
-          if ($LASTEXITCODE -eq 0) {
+          set -e
+          test -s dist/SkyrimFPV.esp && test -s dist/SKSE/Plugins/SkyrimFPV.dll && test -s dist/SKSE/Plugins/SkyrimFPV.ini
+          (cd dist && zip -qr ../SkyrimFPV.zip .)
+          unzip -l SkyrimFPV.zip
+          notes="Build ${GITHUB_SHA:0:7}. To install or update on Steam Deck or Windows, run the one-line installer from the README. For Mod Organizer 2 or Vortex, install SkyrimFPV.zip."
+          if gh release view latest > /dev/null 2>&1; then
             gh release upload latest SkyrimFPV.zip --clobber
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-            gh release edit latest --notes "Built from ${{ github.sha }}. Install on Steam Deck or Windows: see the README. Mod managers: install this zip."
-          } else {
-            gh release create latest SkyrimFPV.zip --title "Skyrim-FPV / SlowBlinkFPV (latest build)" --notes "Built from ${{ github.sha }}. Install on Steam Deck or Windows: see the README. Mod managers: install this zip." --latest
-          }
+            # The tag goes along, so the source next to the download is the source it was built from
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true --silent
+            gh release edit latest --title "Skyrim FPV (latest build)" --notes "$notes"
+          else
+            gh release create latest SkyrimFPV.zip --target "$GITHUB_SHA" --title "Skyrim FPV (latest build)" --notes "$notes" --latest
+          fi

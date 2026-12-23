@@ -1,25 +1,35 @@
 // Skyrim FPV - SKSE plugin entry point.
+#include "Blaster.h"
 #include "Config.h"
 #include "CrashTrail.h"
 #include "Drone.h"
+#include "Hooks.h"
 #include "Input.h"
+#include "Overlay.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#ifndef SKYRIMFPV_BUILD
+#	define SKYRIMFPV_BUILD "local"
+#endif
+
 using namespace std::literals;
 
 namespace
 {
 	constexpr auto kPluginFile = "SkyrimFPV.esp"sv;
-	// SPEL records from tools/make_esp.py
+
+	// The SPEL records made by tools/make_esp.py
 	struct FpvSpell
 	{
 		RE::FormID localID;
@@ -27,40 +37,50 @@ namespace
 		RE::SpellItem* spell{ nullptr };
 	};
 	FpvSpell g_spells[] = {
-		{ 0x801, sf::drone::Kind::kTeleport },  // FPV Teleport
-		{ 0x805, sf::drone::Kind::kKamikaze },  // FPV Kamikaze
-		{ 0x807, sf::drone::Kind::kBlaster },   // FPV Blaster
+		{ 0x801, sf::drone::Kind::kTeleport },
+		{ 0x805, sf::drone::Kind::kKamikaze },
+		{ 0x807, sf::drone::Kind::kBlaster },
 	};
-	RE::SpellItem* g_spell{ nullptr };
 
 	void SetupLog()
 	{
-		auto dir = SKSE::log::log_directory();
-		if (!dir)
-			return;
-		auto path = *dir / "SkyrimFPV.log";
-		// Keep the last session's log: after a crash or freeze, that's the one that matters.
-		std::error_code ec;
-		std::filesystem::rename(path, *dir / "SkyrimFPV.previous.log", ec);
-		sf::crash::Install((*dir / "SkyrimFPV.crash.log").string());
-		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
-		auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
-		log->set_level(spdlog::level::info);
-		log->flush_on(spdlog::level::info);
-		spdlog::set_default_logger(std::move(log));
-		spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
+		namespace fs = std::filesystem;
+		const auto open = [](const fs::path& a_folder) {
+			const auto log = a_folder / "SkyrimFPV.log";
+			// Keep the last session's: after a crash or freeze, that's the one that matters.
+			std::error_code ec;
+			fs::rename(log, a_folder / "SkyrimFPV.previous.log", ec);
+			auto logger = std::make_shared<spdlog::logger>("global", std::make_shared<spdlog::sinks::basic_file_sink_mt>(log.string(), true));
+			logger->set_level(spdlog::level::info);
+			logger->flush_on(spdlog::level::info);
+			spdlog::set_default_logger(std::move(logger));
+			spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
+			sf::crash::Install((a_folder / "SkyrimFPV.crash.log").string(), SKYRIMFPV_BUILD);
+		};
+		try {
+			if (const auto folder = SKSE::log::log_directory()) {
+				open(*folder);
+				return;
+			}
+		} catch (const std::exception&) {
+			// A Windows user name can have characters that don't fit an 8-bit path. No reason not to start.
+		}
+		try {
+			open("Data/SKSE/Plugins");
+		} catch (const std::exception&) {
+		}
 	}
 
-	// "Skyrim.esm|0x01C789" -> SpellItem*
-	RE::SpellItem* ParseSpell(const std::string& a_spec)
+	// "Skyrim.esm|0x07A82B" from the INI
+	RE::SpellItem* FindSpell(const std::string& a_setting, const char* a_consequence)
 	{
-		const auto bar = a_spec.find('|');
-		if (bar == std::string::npos)
-			return nullptr;
-		const auto mod = a_spec.substr(0, bar);
-		const auto id = static_cast<RE::FormID>(std::stoul(a_spec.substr(bar + 1), nullptr, 16)) & 0x00FFFFFF;
-		auto dh = RE::TESDataHandler::GetSingleton();
-		return dh ? dh->LookupForm<RE::SpellItem>(id, mod) : nullptr;
+		const auto bar = a_setting.find('|');
+		const auto id = bar == std::string::npos ? 0ul : std::strtoul(a_setting.c_str() + bar + 1, nullptr, 16);
+		auto data = RE::TESDataHandler::GetSingleton();
+		auto spell = data && id ? data->LookupForm<RE::SpellItem>(static_cast<RE::FormID>(id & 0x00FFFFFF), a_setting.substr(0, bar)) : nullptr;
+		if (!spell)
+			SKSE::log::error("Spell '{}' from SkyrimFPV.ini not found: {}", a_setting, a_consequence);
+		return spell;
 	}
 
 	class SpellCastSink : public RE::BSTEventSink<RE::TESSpellCastEvent>
@@ -72,14 +92,12 @@ namespace
 			return &sink;
 		}
 
-		RE::BSEventNotifyControl ProcessEvent(const RE::TESSpellCastEvent* a_event,
-			RE::BSTEventSource<RE::TESSpellCastEvent>*) override
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESSpellCastEvent* a_event, RE::BSTEventSource<RE::TESSpellCastEvent>*) override
 		{
 			if (!a_event || !a_event->object || a_event->object.get() != RE::PlayerCharacter::GetSingleton())
 				return RE::BSEventNotifyControl::kContinue;
 			for (const auto& f : g_spells) {
 				if (f.spell && a_event->spell == f.spell->GetFormID()) {
-					SKSE::log::info("{} cast by player", f.spell->GetName());
 					sf::drone::RequestLaunch(f.kind);
 					break;
 				}
@@ -88,72 +106,68 @@ namespace
 		}
 	};
 
-	void GiveSpell()
+	void GiveSpells()
 	{
-		if (!sf::GetConfig().giveSpellOnLoad)
-			return;
 		auto player = RE::PlayerCharacter::GetSingleton();
-		if (!player)
+		if (!player || !sf::GetConfig().giveSpellOnLoad)
 			return;
 		for (const auto& f : g_spells) {
 			if (f.spell && !player->HasSpell(f.spell)) {
 				player->AddSpell(f.spell);
-				SKSE::log::info("Added {} to player", f.spell->GetName());
+				SKSE::log::info("Added {} to the player", f.spell->GetName());
 			}
 		}
 	}
 
-	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
+	void OnDataLoaded()
 	{
-		switch (a_msg->type) {
+		auto data = RE::TESDataHandler::GetSingleton();
+		std::vector<RE::SpellItem*> own;
+		for (auto& f : g_spells) {
+			f.spell = data ? data->LookupForm<RE::SpellItem>(f.localID, kPluginFile) : nullptr;
+			if (f.spell)
+				own.push_back(f.spell);
+			else
+				SKSE::log::error("Spell {:X} is missing: is {} enabled, and from the same version?", f.localID, kPluginFile);
+		}
+		if (own.empty())
+			return;
+
+		const auto& cfg = sf::GetConfig();
+		sf::blaster::SetOwnSpells(std::move(own));
+		sf::blaster::SetFallback(FindSpell(cfg.blasterFallbackSpell, "the Blaster has nothing to fall back to"));
+		sf::drone::SetPayload(FindSpell(cfg.kamikazeSpell, "the Kamikaze won't explode"));
+
+		sf::hooks::Install();
+		if (auto window = RE::BSGraphics::Renderer::GetCurrentRenderWindow(); window && window->swapChain)
+			sf::overlay::Install(window->swapChain, RE::BSGraphics::Renderer::GetDevice());
+		else
+			SKSE::log::warn("No picture to draw on yet: flying without the on-screen display");
+		for (const auto& controller : sf::input::ListJoysticks())
+			SKSE::log::info("Controller {}", controller);
+		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESSpellCastEvent>(SpellCastSink::Get());
+		SKSE::log::info("Ready");
+	}
+
+	void OnMessage(SKSE::MessagingInterface::Message* a_message)
+	{
+		switch (a_message->type) {
 		case SKSE::MessagingInterface::kDataLoaded:
-			{
-				auto dh = RE::TESDataHandler::GetSingleton();
-				for (auto& f : g_spells)
-					f.spell = dh ? dh->LookupForm<RE::SpellItem>(f.localID, kPluginFile) : nullptr;
-				g_spell = g_spells[0].spell;
-				if (!g_spell) {
-					SKSE::log::error("{} not loaded or spell missing - is the plugin enabled?", kPluginFile);
-					return;
-				}
-
-				const auto& payload = sf::GetConfig().payloadSpell;
-				auto payloadSpell = ParseSpell(payload);
-				if (!payloadSpell)
-					SKSE::log::error("KamikazeSpell '{}' not found - the Kamikaze will not explode", payload);
-				sf::drone::SetPayload(payloadSpell);
-				auto iceSpell = ParseSpell(sf::GetConfig().iceSpell);
-				if (!iceSpell)
-					SKSE::log::error("IceSpell '{}' not found - the Blaster has no fallback", sf::GetConfig().iceSpell);
-				sf::drone::SetIceSpell(iceSpell);
-				std::vector<RE::SpellItem*> own;
-				for (const auto& f : g_spells) {
-					if (f.spell)
-						own.push_back(f.spell);
-					else
-						SKSE::log::error("Spell {:X} missing from {}: is it the matching version?", f.localID, kPluginFile);
-				}
-				sf::drone::SetOwnSpells(std::move(own));
-
-				sf::drone::InstallHooks();
-				RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESSpellCastEvent>(SpellCastSink::Get());
-				SKSE::log::info("Skyrim FPV ready");
-				break;
-			}
+			OnDataLoaded();
+			break;
 		case SKSE::MessagingInterface::kSaveGame:
 			if (sf::drone::IsActive())
 				SKSE::log::warn("Saved during a flight: that save may load with no body or world");
 			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
-			SKSE::log::info("Save is loading...");
+			SKSE::log::info("A save is loading");
 			sf::drone::OnLoadStart();
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
 		case SKSE::MessagingInterface::kNewGame:
-			SKSE::log::info("Game loaded (type {}), giving spell if needed", a_msg->type);
+			SKSE::log::info("{}", a_message->type == SKSE::MessagingInterface::kNewGame ? "New game" : "Save loaded");
 			sf::drone::OnLoadEnd();
-			GiveSpell();
-			SKSE::log::info("Load handling done");
+			GiveSpells();
 			break;
 		default:
 			break;
@@ -163,10 +177,12 @@ namespace
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-	SKSE::Init(a_skse);
+	// Without its own logging: that would wipe the last session's log before SetupLog() can keep it.
+	SKSE::Init(a_skse, { .log = false });
 	SetupLog();
+	SKSE::log::info("Skyrim FPV {} (build {}) on Skyrim {}", SKSE::GetPluginVersion().string("."), SKYRIMFPV_BUILD,
+		REL::Module::get().version().string("."));
 	sf::LoadConfig("Data/SKSE/Plugins/SkyrimFPV.ini");
-	SKSE::log::info("Skyrim FPV loading");
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
 	return true;
 }

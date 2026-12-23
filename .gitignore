@@ -1,6 +1,10 @@
 build/
+build-deps/
+.deps/
 out/
+dist/SkyrimFPV.esp
 *.dll
 *.pdb
-.deps/
-build-deps/
+*.map
+*.exe
+__pycache__/

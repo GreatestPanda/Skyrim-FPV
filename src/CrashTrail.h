@@ -6,8 +6,19 @@
 
 namespace sf::crash
 {
-	// a_file: where to write. Safe to call once at startup.
-	void Install(const std::string& a_file);
-	// What the mod is doing on the game thread right now (string literals only), "" when it's done.
-	void Step(const char* a_step);
+	// a_file: where to write. a_build: which build this is. Safe to call once at startup.
+	void Install(const std::string& a_file, const std::string& a_build);
+
+	// Says what the mod is doing on the game's thread, for as long as it exists. String literals only. They nest.
+	class Doing
+	{
+	public:
+		explicit Doing(const char* a_what);
+		~Doing();
+		Doing(const Doing&) = delete;
+		Doing& operator=(const Doing&) = delete;
+
+	private:
+		const char* _before;
+	};
 }

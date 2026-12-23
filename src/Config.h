@@ -1,5 +1,5 @@
 #pragma once
-// Settings loaded from Data/SKSE/Plugins/SkyrimFPV.ini
+// Settings from Data/SKSE/Plugins/SkyrimFPV.ini, and the radio calibration next to it.
 // Header is std-only so it can be shared between Windows-API and CommonLib translation units.
 
 #include "FlightModel.h"
@@ -8,25 +8,24 @@
 
 namespace sf
 {
-	// Where a switch (arm / detonate / abort) comes from.
+	// Where a switch comes from.
 	struct SwitchSource
 	{
 		enum class Kind { kNone, kButton, kAxis } kind{ Kind::kNone };
 		int index{ -1 };
-		bool invert{ false };  // axis: active when LOW instead of high
-		// Axis positions the wizard saw. On = closer to `on` than to `off`, so any position of a
-		// 2- or 3-way switch works, whichever way it rests.
+		// Axis readings for on and off. It counts as on when it's nearer `on`, so any position of a 2- or
+		// 3-way switch works, whichever way it rests.
 		double on{ 1.0 };
 		double off{ 0.0 };
 	};
 
 	struct AxisMap
 	{
-		int index{ 0 };       // 0=X 1=Y 2=Z 3=Rx 4=Ry 5=Rz 6=Slider1 7=Slider2 (DirectInput)
+		int index{ 0 };  // 0=X 1=Y 2=Z 3=Rx 4=Ry 5=Rz 6=Slider1 7=Slider2 (DirectInput)
 		bool invert{ false };
 		double deadband{ 0.01 };
-		// Calibration: value = (raw - center) / range.  Sticks: center = rest, range = full-deflection
-		// offset (sign = direction).  Throttle: center = raw at bottom, range = top - bottom (0..1 out).
+		// value = (raw - center) / range. Sticks: center = at rest, range = fully over (its sign is the
+		// direction). Throttle: center = bottom, range = top - bottom, giving 0..1.
 		double center{ 0.0 };
 		double range{ 1.0 };
 	};
@@ -35,57 +34,45 @@ namespace sf
 	{
 		// --- Input ---
 		std::string joystickName{ "EdgeTX,OpenTX,ExpressLRS,ELRS,RadioMaster,Jumper,BetaFPV,TBS" };
-		int joystickIndex{ -1 };        // -1 = pick by name, else winmm id 0..15
-		bool allowGamepadFallback{ false };  // true = fly with the Deck's sticks if no radio
+		int joystickIndex{ -1 };             // -1 = pick by name
+		bool allowGamepadFallback{ false };  // fly with the Deck's sticks if there's no radio
 		bool debugInput{ false };
-		bool calibrate{ false };        // run the calibration wizard on the next cast
-		bool calibrated{ false };       // set once SkyrimFPV_Calibration.ini exists
+		bool calibrate{ false };             // run the calibration wizard on the next cast
+		bool calibrated{ false };            // SkyrimFPV_Calibration.ini exists and makes sense
 
 		AxisMap roll{ 0, false };
-		AxisMap pitch{ 1, true };       // most radios report stick-forward as negative Y
+		AxisMap pitch{ 1, true };            // most radios report stick-forward as negative Y
 		AxisMap throttle{ 2, false, 0.0, -1.0, 2.0 };
 		AxisMap yaw{ 3, false };
-
-		SwitchSource arm{};             // none = auto-arm once throttle is low
-		SwitchSource detonate{};
+		SwitchSource trigger{};
 		SwitchSource abort{};
-		SwitchSource fire{};            // ice spikes while held (radio SD switch)
 
 		// --- Flight ---
 		FlightParams flight{};
 
-		// --- Spell behaviour ---
-		double maxFlightSeconds{ 0.0 };  // 0 = unlimited
-		double maxRangeMeters{ 0.0 };   // 0 = unlimited
+		// --- Spells ---
+		double maxFlightSeconds{ 0.0 };      // 0 = unlimited
+		double maxRangeMeters{ 0.0 };        // Teleport; 0 = unlimited
+		double weaponRangeMeters{ 300.0 };   // Kamikaze and Blaster; 0 = unlimited
 		double collisionGraceSeconds{ 0.35 };
 		double launchHeightMeters{ 2.2 };
 		double launchForwardMeters{ 1.0 };
-		double weaponRangeMeters{ 300.0 };                   // Kamikaze and Blaster
-		std::string payloadSpell{ "Skyrim.esm|0x07A82B" };  // vanilla Fire Storm
-		std::string iceSpell{ "Skyrim.esm|0x02B96C" };       // vanilla Ice Spike
-		double fireRate{ 4.0 };                              // Blaster shots per second
+		std::string kamikazeSpell{ "Skyrim.esm|0x07A82B" };        // Fire Storm
+		std::string blasterFallbackSpell{ "Skyrim.esm|0x02B96C" };  // Ice Spike
+		double blasterFireRate{ 4.0 };       // shots per second
+		bool giveSpellOnLoad{ true };
 
-		bool giveSpellOnLoad{ true };   // testing: spell given directly (SlowBlink disabled)
-
-		// --- SlowBlink encounter ---
-		bool slowBlinkEnabled{ false };  // off until the encounter is reworked
-		std::string slowBlinkLocation{ "Riverwood" };      // camp appears on first arrival here
-		double slowBlinkDistanceFeet{ 60.0 };
-		double slowBlinkSideFeet{ 35.0 };                  // + = right of the road, - = left
-		std::string slowBlinkPlaceAt{ "19603.36, -47322.13" };  // "x,y" or "x,y,z"; empty = near player
-		std::string slowBlinkRobe{ "Apprentice Robes" };  // vanilla item name, empty = template clothes
-		std::string campfireForm;                         // optional "Plugin|FormID" overrides
-		std::string cookingSpitForm;
-		bool invertCameraQuat{ false };  // flip if yaw/pitch appear mirrored in game
-		bool showSticks{ true };         // on-screen stick gimbals while flying
+		// --- Camera ---
+		bool rollView{ true };               // lean the picture with the drone
+		bool showSticks{ true };             // stick positions on screen while flying
 	};
 
 	Config& GetConfig();
-	// Loads the INI at the given path. Missing keys keep their defaults.
-	void LoadConfig(const std::string& iniPath);
+	// Loads the INI at the given path, relative to the game's folder. Missing keys keep their defaults and
+	// numbers that make no sense are pulled back into range.
+	void LoadConfig(const std::string& a_ini);
 
-	// Writes the wizard's result to SkyrimFPV_Calibration.ini (never touched by the installer)
-	// and applies it to the live config.
+	// Writes the wizard's result to SkyrimFPV_Calibration.ini, which updates never touch, and uses it.
 	void SaveCalibration(const AxisMap& a_roll, const AxisMap& a_pitch, const AxisMap& a_yaw, const AxisMap& a_throttle,
-		const SwitchSource& a_fire, const SwitchSource& a_detonate);
+		const SwitchSource& a_trigger);
 }

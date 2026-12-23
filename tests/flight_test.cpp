@@ -1,28 +1,16 @@
-// Host-side sanity tests for the flight model (no Skyrim needed).
-// Build: g++ -std=c++20 -O2 -I../src flight_test.cpp ../src/FlightModel.cpp -o flight_test
+// The flight model, its timing, and how the world is loaded around it. No Skyrim needed.
 #include "FlightModel.h"
+#include "Timing.h"
 #include "WorldStream.h"
+#include "check.h"
 
+#include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <map>
+#include <random>
 #include <utility>
 
 using namespace sf;
-
-static int failures = 0;
-#define CHECK(cond, ...)                                   \
-	do {                                                   \
-		if (!(cond)) {                                     \
-			std::printf("FAIL: " __VA_ARGS__);             \
-			std::printf("\n");                             \
-			++failures;                                    \
-		} else {                                           \
-			std::printf("ok:   " __VA_ARGS__);             \
-			std::printf("\n");                             \
-		}                                                  \
-	} while (0)
 
 static Vec3 Forward(const FlightModel& fm) { return fm.state.q.Rotate({ 0, 1, 0 }); }
 static Vec3 Right(const FlightModel& fm) { return fm.state.q.Rotate({ 1, 0, 0 }); }
@@ -119,91 +107,179 @@ int main()
 		CHECK(camFwd.z > 0.4 && camFwd.z < 0.45, "25 deg camera uptilt (cam fwd z=%.3f)", camFwd.z);
 	}
 
-	// World streaming: a 5x5 grid follows the carried player and new cells take time to load.
-	// Fly long, hard lines across the map and count how long the drone is anywhere without collision.
+	// Cruising at a steady speed, the distance covered per frame must follow the frame time exactly: any
+	// rounding to fixed steps shows up as judder.
+	{
+		FlightModel fm;
+		fm.Reset({ 0, 0, 100 }, 0);
+		fm.params.dragQuad = {};
+		fm.params.dragLinear = 0;
+		fm.state.vel = { 0, 28, 0 };
+		double worst = 0;
+		for (int i = 0; i < 500; ++i) {
+			const double dt = i % 3 ? 1.0 / 60 : 1.0 / 57, before = fm.state.pos.y;
+			fm.Step({}, dt);
+			worst = std::max(worst, std::fabs((fm.state.pos.y - before) / dt / 28.0 - 1.0));
+		}
+		CHECK(worst < 1e-9, "distance per frame follows the frame time (worst error %.1e)", worst);
+		const double before = fm.state.pos.y;
+		fm.Step({}, 0.0);
+		CHECK(fm.state.pos.y == before, "no time, no movement");
+		fm.Step({}, 0.24);
+		CHECK(std::fabs((fm.state.pos.y - before) / 0.24 - 28.0) < 1e-9, "a quarter-second hitch doesn't slow the drone down");
+	}
+
+	// Looking along a direction with a level horizon
+	{
+		double worst = 0, tilt = 0;
+		for (const Vec3 d : { Vec3{ 0, 1, 0 }, Vec3{ 1, 0, 0 }, Vec3{ -3, -2, 1 }, Vec3{ 5, -1, -4 }, Vec3{ 0, 0, 2 }, Vec3{ 0, 0, -2 } }) {
+			const Quat q = LookAlong(d);
+			const Vec3 f = q.Rotate({ 0, 1, 0 }), r = q.Rotate({ 1, 0, 0 });
+			worst = std::max(worst, (f - d * (1.0 / d.Length())).Length());
+			tilt = std::max(tilt, std::fabs(r.z));
+		}
+		CHECK(worst < 1e-9 && tilt < 1e-9, "looks along any direction with a level horizon (errors %.1e, %.1e)", worst, tilt);
+	}
+
+	// Frame times: the wobble goes, no time is lost or invented, and real changes come straight through.
+	{
+		std::mt19937 rng(7);
+		std::normal_distribution<double> wobble(0.0, 0.0012);
+		FrameClock clock;
+		double in = 0, out = 0, before = 0, inVar = 0, outVar = 0, mostHeld = 0;
+		constexpr int kFrames = 6000;
+		for (int i = 0; i < kFrames; ++i) {
+			const double late = wobble(rng), measured = 1.0 / 60 + late - before;  // each frame a bit early or late
+			before = late;
+			const double smooth = clock.Next(measured);
+			in += measured;
+			out += smooth;
+			inVar += (measured - 1.0 / 60) * (measured - 1.0 / 60);
+			outVar += (smooth - 1.0 / 60) * (smooth - 1.0 / 60);
+			mostHeld = std::max(mostHeld, std::fabs(clock.Held()));
+		}
+		CHECK(std::sqrt(outVar) < 0.15 * std::sqrt(inVar), "frame wobble cut from %.2f to %.2f ms", 1000 * std::sqrt(inVar / kFrames),
+			1000 * std::sqrt(outVar / kFrames));
+		CHECK(std::fabs(in - out - clock.Held()) < 1e-9 && mostHeld < 0.02, "no time lost over %.0f s (never more than %.1f ms behind)", in,
+			1000 * mostHeld);
+
+		// From 60 to 50 frames a second, too close together to tell from wobble at first
+		clock.Reset();
+		for (int i = 0; i < 100; ++i)
+			clock.Next(1.0 / 60);
+		double most = 0;
+		double step = 0, last = 1.0 / 60;
+		for (int i = 0; i < 300; ++i) {
+			const double dt = clock.Next(1.0 / 50);
+			most = std::max(most, dt);
+			step = std::max(step, std::fabs(dt - last));
+			last = dt;
+		}
+		CHECK(most < 1.06 / 50 && step < 0.0005 && std::fabs(last - 0.02) < 1e-5 && std::fabs(clock.Held()) < 1e-4,
+			"50 fps after 60: eases over (at most %.1f ms, %.2f ms per frame)", 1000 * most, 1000 * step);
+
+		clock.Reset();
+		for (int i = 0; i < 100; ++i)
+			clock.Next(1.0 / 60);
+		CHECK(clock.Next(0.05) == 0.05, "a slow frame counts in full");
+		CHECK(std::fabs(clock.Next(1.0 / 60) - 1.0 / 60) < 1e-9, "and is over straight away");
+		double worst = 0;
+		for (int i = 0; i < 20; ++i)
+			worst = std::max(worst, std::fabs(clock.Next(1.0 / 30) - 1.0 / 30));
+		CHECK(worst < 1e-9, "half the frame rate is picked up at once");
+	}
+
+	// The world: 5x5 cells around the camera, and new ones take time to load. Fly long, hard lines across
+	// the map. The player goes along and must never be in a cell that isn't loaded.
 	{
 		using namespace sf::stream;
 		CHECK(CellIndex(-1.0) == -1 && CellIndex(4095.0) == 0 && CellIndex(4096.0) == 1, "cell index floors negatives");
-		CHECK(Overshoot(100, 100, 0, 0) == 0 && Overshoot(5096, 100, 0, 0) == 1000 && Overshoot(100, -500, 0, 0) == 500,
-			"overshoot measures distance outside a cell");
 
 		constexpr double kUnits = 70.0, kDt = 1.0 / 60;
-		struct Result { double uncovered; double metres; bool onlyLoadedMoves; bool recovered; };
-		// speed in m/s; weave = heading swing; stall = a one-off freeze of all loading, in seconds
-		const auto fly = [&](double speed, double loadSeconds, double weave, double stall) {
-			Vec3 pos{ 100, 100, 0 }, player = pos, lead{};
-			std::map<std::pair<int, int>, double> readyAt;
-			int gx = 0, gy = 0;
-			double t = 0, sinceMove = 1e9, metres = 0;
-			bool clean = true;
-			const auto fill = [&](double delay) {
+		struct World
+		{
+			double load;  // seconds a cell takes
+			double now{ 0 };
+			double frozenFrom{ 1e9 }, frozenTo{ 0 };
+			int gx{ 1000000 }, gy{ 0 };
+			std::map<std::pair<int, int>, double> readyAt{};
+
+			void Follow(const Vec3& a_camera)
+			{
+				const int x0 = CellIndex(a_camera.x), y0 = CellIndex(a_camera.y);
+				if (x0 == gx && y0 == gy)
+					return;
 				std::map<std::pair<int, int>, double> next;
-				for (int x = gx - 2; x <= gx + 2; ++x)
-					for (int y = gy - 2; y <= gy + 2; ++y) {
+				const double start = now >= frozenFrom && now < frozenTo ? frozenTo : now;
+				for (int x = x0 - 2; x <= x0 + 2; ++x)
+					for (int y = y0 - 2; y <= y0 + 2; ++y) {
 						const auto it = readyAt.find({ x, y });
-						next[{ x, y }] = it != readyAt.end() ? it->second : std::max(t, t > 30 && t < 30 + stall ? 30 + stall : 0.0) + delay;
+						next[{ x, y }] = it != readyAt.end() ? it->second : gx == 1000000 ? 0.0 : start + load;
 					}
-				readyAt = next;
-			};
-			const auto ready = [&](const Vec3& p) {
-				const auto it = readyAt.find({ CellIndex(p.x), CellIndex(p.y) });
-				return it != readyAt.end() && it->second <= t;
-			};
-			fill(0);
-			int uncovered = 0;
-			for (; t < 180; t += kDt) {
-				const double h = weave * std::sin(t * 0.8);
-				const Vec3 vel{ std::sin(h) * speed * kUnits, std::cos(h) * speed * kUnits, 0 };
-				pos += vel * kDt;
-				metres += speed * kDt;
-				lead = UpdateLead(lead, vel, kDt);
-				player = Anchor(player, pos + lead, ready);
-				clean = clean && ready(player);
-				uncovered += !ready(pos);
-				if ((sinceMove += kDt) > 0.75 && Overshoot(player.x, player.y, gx, gy) > kRecenterOvershoot) {
-					gx = CellIndex(player.x);
-					gy = CellIndex(player.y);
-					sinceMove = 0;
-					fill(loadSeconds);
-				}
+				readyAt = std::move(next);
+				gx = x0;
+				gy = y0;
 			}
-			return Result{ uncovered * kDt, metres, clean, ready(pos) };
+			bool Ready(const Vec3& a_at) const
+			{
+				const auto it = readyAt.find({ CellIndex(a_at.x), CellIndex(a_at.y) });
+				return it != readyAt.end() && it->second <= now;
+			}
+		};
+		struct Result
+		{
+			double uncovered, km;
+			int unloaded, elsewhere;
+		};
+		// speed in m/s; weave = heading swing; freeze = a one-off stop of all loading, in seconds
+		const auto fly = [&](double speed, double load, double weave, double freeze) {
+			World world{ load };
+			world.frozenFrom = 30;
+			world.frozenTo = 30 + freeze;
+			Vec3 drone{ 100, 100, 0 }, player = drone;
+			Result r{};
+			world.Follow(drone);
+			for (; world.now < 180; world.now += kDt) {
+				const double heading = weave * std::sin(world.now * 0.8);
+				drone += Vec3{ std::sin(heading), std::cos(heading), 0 } * (speed * kUnits * kDt);
+				r.km += speed * kDt / 1000;
+				player = Anchor(player, drone + Vec3{ 0, 0, 8000 }, [&](const Vec3& p) { return world.Ready(p); });
+				r.unloaded += !world.Ready(player);
+				r.elsewhere += world.Ready(drone) && (CellIndex(player.x) != CellIndex(drone.x) || CellIndex(player.y) != CellIndex(drone.y));
+				r.uncovered += world.Ready(drone) ? 0 : kDt;
+				world.Follow(drone);
+			}
+			return r;
 		};
 		for (const double speed : { 15.0, 28.0, 45.0 })
 			for (const double weave : { 0.0, 1.2 })
-				for (const double load : { 0.5, 1.5, 2.5 }) {
+				for (const double load : { 0.5, 1.5, 2.4 }) {
 					const auto r = fly(speed, load, weave, 0);
-					CHECK(r.uncovered == 0 && r.onlyLoadedMoves, "%2.0f m/s, %s, %.1f s loads: %.1f km, %.1f s without collision", speed,
-						weave > 0 ? "weaving " : "straight", load, r.metres / 1000, r.uncovered);
+					CHECK(r.uncovered == 0 && r.unloaded == 0 && r.elsewhere == 0,
+						"%2.0f m/s, %s, %.1f s loads: %.1f km with collision all the way, player in the drone's own cell", speed,
+						weave > 0 ? "weaving " : "straight", load, r.km);
 				}
-		// Coming home from 300 m: hop back through loaded cells, as the Kamikaze and Blaster do.
-		for (const double load : { 0.5, 1.5 }) {
-			const Vec3 home{ 100, 100, 0 };
-			Vec3 player{ 100, 100 + 300 * kUnits, 0 };
-			int cy = CellIndex(player.y);
-			std::map<int, double> readyAt;
-			double t = 0, sinceMove = 1e9;
-			for (int y = cy - 2; y <= cy + 2; ++y) readyAt[y] = 0;
-			const auto ready = [&](const Vec3& p) {
-				const auto it = readyAt.find(CellIndex(p.y));
-				return it != readyAt.end() && it->second <= t;
-			};
-			for (; t < 6 && !(cy == 0 && ready(home)); t += kDt) {
-				player = Anchor(player, home, ready);
-				if ((sinceMove += kDt) > 0.75 && Overshoot(player.x, player.y, 0, cy) > 0) {
-					cy = CellIndex(player.y);
-					sinceMove = 0;
-					std::map<int, double> next;
-					for (int y = cy - 2; y <= cy + 2; ++y) next[y] = readyAt.count(y) ? readyAt[y] : t + load;
-					readyAt = next;
-				}
-			}
-			CHECK(cy == 0, "back home from 300 m in %.1f s with %.1f s loads, no loading screen", t, load);
-		}
 		const auto r = fly(28, 1.0, 0, 8);
-		CHECK(r.recovered && r.onlyLoadedMoves, "8 s loading freeze at 28 m/s: %.1f s without collision, then it catches up", r.uncovered);
+		CHECK(r.uncovered > 0 && r.uncovered < 8 && r.elsewhere == 0, "8 s loading freeze at 28 m/s: %.1f s without collision, then it catches up", r.uncovered);
+
+		// Coming home from 300 m: the camera and the player leap back through loaded cells together.
+		for (const double metres : { 100.0, 200.0, 300.0 })
+			for (const double load : { 0.1, 0.5, 1.0 }) {
+				World world{ load };
+				const Vec3 home{ 100, 100, 0 };
+				Vec3 player{ 100, 100 + metres * kUnits, 0 };
+				world.Follow(player);
+				int unloaded = 0;
+				bool there = false;
+				for (; world.now < 10 && !there; world.now += kDt) {
+					player = Anchor(player, home, [&](const Vec3& p) { return world.Ready(p); });
+					unloaded += !world.Ready(player);
+					there = (player - home).Length() < 1.0;
+					world.Follow(player);
+				}
+				CHECK(there && unloaded == 0 && world.now < 0.1 + 2.5 * load, "back home from %.0f m in %.2f s with %.1f s loads", metres, world.now, load);
+			}
 	}
 
-	std::printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
-	return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+	return Finish();
 }

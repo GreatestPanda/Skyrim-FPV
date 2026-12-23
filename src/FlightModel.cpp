@@ -50,7 +50,16 @@ namespace sf
 		state.pos = posM;
 		state.q = Quat::AxisAngle({ 0, 0, 1 }, yawRadRH);
 		armed = false;
-		_accum = 0;
+	}
+
+	Quat LookAlong(const Vec3& direction)
+	{
+		const double length = direction.Length();
+		if (length <= 0.0)
+			return {};
+		const double heading = std::atan2(direction.x, direction.y);  // clockwise from north
+		const double elevation = std::asin(std::clamp(direction.z / length, -1.0, 1.0));
+		return Quat::AxisAngle({ 0, 0, 1 }, -heading) * Quat::AxisAngle({ 1, 0, 0 }, elevation);
 	}
 
 	Quat FlightModel::CameraOrientation() const
@@ -61,11 +70,12 @@ namespace sf
 
 	void FlightModel::Step(const Sticks& in, double dt)
 	{
-		_accum += std::clamp(dt, 0.0, 0.1);
-		while (_accum >= kSubStep) {
-			Integrate(in, kSubStep);
-			_accum -= kSubStep;
-		}
+		// Equal sub-steps that add up to exactly dt. Fixed ones with a remainder carried over would make the
+		// distance covered per frame jump by up to 12%, which shows as judder.
+		dt = std::clamp(dt, 0.0, kLongestFrame);
+		const int steps = static_cast<int>(std::ceil(dt / kSubStep));
+		for (int i = 0; i < steps; ++i)
+			Integrate(in, dt / steps);
 	}
 
 	void FlightModel::Integrate(const Sticks& in, double h)

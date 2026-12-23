@@ -1,7 +1,11 @@
 #include "CrashTrail.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
+#ifndef WIN32_LEAN_AND_MEAN
+#	define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
 #include <Windows.h>
 
 #include <atomic>
@@ -13,7 +17,8 @@ namespace sf::crash
 	namespace
 	{
 		char g_file[MAX_PATH * 2]{};
-		std::atomic<const char*> g_step{ "" };
+		char g_build[64]{};
+		std::atomic<const char*> g_doing{ "" };
 		std::atomic<DWORD> g_thread{ 0 };
 		std::atomic<int> g_written{ 0 };
 
@@ -48,13 +53,14 @@ namespace sf::crash
 			SYSTEMTIME t{};
 			GetLocalTime(&t);
 			const DWORD thread = GetCurrentThreadId();
-			const char* step = g_step.load();
-			std::fprintf(out, "[%02d:%02d:%02d] Access violation at ", t.wHour, t.wMinute, t.wSecond);
+			const char* doing = g_doing.load();
+			std::fprintf(out, "[%04d-%02d-%02d %02d:%02d:%02d] %s: access violation at ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+				t.wSecond, g_build);
 			WriteAddress(out, record->ExceptionAddress);
-			std::fprintf(out, " %s %p | thread %lu%s | mod step: %s\n",
+			std::fprintf(out, " %s %p | thread %lu%s | the mod was doing: %s\n",
 				record->NumberParameters > 1 && record->ExceptionInformation[0] ? "writing" : "reading",
 				record->NumberParameters > 1 ? reinterpret_cast<void*>(record->ExceptionInformation[1]) : nullptr, thread,
-				thread == g_thread.load() ? " (game thread)" : "", step && *step ? step : "none");
+				thread == g_thread.load() ? " (the game's)" : "", *doing ? doing : "nothing");
 			void* frames[24]{};
 			const auto count = CaptureStackBackTrace(0, 24, frames, nullptr);
 			for (unsigned short i = 0; i < count; ++i) {
@@ -67,15 +73,18 @@ namespace sf::crash
 		}
 	}
 
-	void Install(const std::string& a_file)
+	void Install(const std::string& a_file, const std::string& a_build)
 	{
 		std::snprintf(g_file, sizeof(g_file), "%s", a_file.c_str());
+		std::snprintf(g_build, sizeof(g_build), "%s", a_build.c_str());
 		AddVectoredExceptionHandler(1, OnException);
 	}
 
-	void Step(const char* a_step)
+	Doing::Doing(const char* a_what) :
+		_before(g_doing.exchange(a_what))
 	{
 		g_thread = GetCurrentThreadId();
-		g_step = a_step;
 	}
+
+	Doing::~Doing() { g_doing = _before; }
 }

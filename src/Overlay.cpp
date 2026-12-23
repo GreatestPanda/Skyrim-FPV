@@ -1,7 +1,13 @@
 #include "Overlay.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
+#include "HudFont.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#	define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
 #include <Windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -14,6 +20,8 @@
 #include <cmath>
 #include <cstdio>
 #include <mutex>
+#include <string>
+#include <utility>
 
 namespace sf::overlay
 {
@@ -24,11 +32,14 @@ namespace sf::overlay
 		PresentFn g_origPresent{ nullptr };
 		ID3D11Device* g_device{ nullptr };
 		ID3D11DeviceContext* g_context{ nullptr };
+		bool g_imguiTried{ false };
 		bool g_imguiReady{ false };
 		std::chrono::steady_clock::time_point g_lastFrame{};
+		float g_veil{ 0.0f };  // how black it is right now
 
 		std::mutex g_lock;
 		Gauge g_gauge{};
+		std::chrono::steady_clock::time_point g_gaugeSet{};
 
 		struct Style
 		{
@@ -60,12 +71,36 @@ namespace sf::overlay
 				dl->AddPolyline(pts, 6, col, ImDrawFlags_Closed, thickness);
 		}
 
+		void ShadowedText(ImDrawList* dl, ImFont* font, float size, ImVec2 p, ImU32 col, const char* text, const char* end = nullptr)
+		{
+			dl->AddText(font, size, { p.x + 1.5f, p.y + 1.5f }, kShadow, text, end);
+			dl->AddText(font, size, p, col, text, end);
+		}
+
 		void CenteredText(ImDrawList* dl, ImFont* font, float size, float cx, float y, ImU32 col, const char* text)
 		{
 			const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-			const ImVec2 p{ std::floor(cx - sz.x * 0.5f), std::floor(y) };
-			dl->AddText(font, size, { p.x + 1.5f, p.y + 1.5f }, kShadow, text);
-			dl->AddText(font, size, p, col, text);
+			ShadowedText(dl, font, size, { std::floor(cx - sz.x * 0.5f), std::floor(y) }, col, text);
+		}
+
+		// Capitals with some air between them, like Skyrim's own titles.
+		void CenteredTitle(ImDrawList* dl, ImFont* font, float size, float cx, float y, ImU32 col, const char* text)
+		{
+			const float gap = size * 0.12f;
+			float width = -gap;
+			for (const char* c = text; *c; ++c)
+				width += font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
+			float x = cx - width * 0.5f;
+			for (const char* c = text; *c; ++c) {
+				ShadowedText(dl, font, size, { x, std::floor(y) }, col, c, c + 1);
+				x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
+			}
+		}
+
+		// The font has Western European letters. A spell's name in another alphabet would come out as boxes.
+		bool CanShow(const std::string& a_text)
+		{
+			return !a_text.empty() && std::ranges::none_of(a_text, [](char c) { return static_cast<unsigned char>(c) > 0xC3; });
 		}
 
 		// Distance meter: fills from the centre as the drone gets further away; pulses red near its limit.
@@ -77,17 +112,17 @@ namespace sf::overlay
 			const int alpha = nearLimit ? static_cast<int>(150.0f + 90.0f * std::sin(timeSec * 10.0f)) : 235;
 			const ImU32 fill = nearLimit ? IM_COL32(225, 50, 40, alpha) : st.fill;
 
-			CenteredText(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 4.0f * scale, kText, st.title);
+			CenteredTitle(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 6.0f * scale, kText, st.title);
 			BarShape(dl, cx, cy, halfW, barH, kBack, true);
 			BarShape(dl, cx, cy, std::max(barH, halfW * frac) - 1.0f, barH - 3.0f * scale, fill, true);
 			BarShape(dl, cx, cy, halfW, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
 
 			char line[64];
 			std::snprintf(line, sizeof(line), "%.0f / %.0f m", g.distance, g.range);
-			const float subSize = std::max(12.0f, 18.0f * scale);
-			float y = cy + barH * 0.5f + 5.0f * scale;
+			const float subSize = std::max(13.0f, 19.0f * scale);
+			const float y = cy + barH * 0.5f + 5.0f * scale;
 			CenteredText(dl, font, subSize, cx, y, kText, line);
-			if (!g.weapon.empty())
+			if (CanShow(g.weapon))
 				CenteredText(dl, font, subSize, cx, y + subSize + 3.0f * scale, g.firing ? st.fillHi : kFrame, g.weapon.c_str());
 		}
 
@@ -113,7 +148,7 @@ namespace sf::overlay
 			}
 			if (!g.showTimer) {
 				// Unlimited flight: just the spell's name under the compass.
-				CenteredText(dl, font, nameSize, cx, cy - nameSize * 0.5f, kText, st.title);
+				CenteredTitle(dl, font, nameSize, cx, cy - nameSize * 0.5f, kText, st.title);
 				return;
 			}
 
@@ -135,14 +170,13 @@ namespace sf::overlay
 			}
 			BarShape(dl, cx, cy, halfW, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
 
-			CenteredText(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 4.0f * scale, kText, st.title);
+			CenteredTitle(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 6.0f * scale, kText, st.title);
 
 			char line[64];
 			const int s = static_cast<int>(std::ceil(std::max(0.0f, g.secondsLeft)));
 			std::snprintf(line, sizeof(line), "%d:%02d", s / 60, s % 60);
-			const float subSize = std::max(12.0f, 18.0f * scale);
+			const float subSize = std::max(13.0f, 19.0f * scale);
 			CenteredText(dl, font, subSize, cx, cy + barH * 0.5f + 5.0f * scale, kText, line);
-
 		}
 
 		// One stick gimbal: a square with centre cross-hairs and a dot where the stick is.
@@ -173,20 +207,17 @@ namespace sf::overlay
 			Gimbal(dl, W * 0.5f - gap - half, cy, half, g.yaw, g.throttle * 2.0f - 1.0f, dot, scale);
 			Gimbal(dl, W * 0.5f + gap + half, cy, half, g.roll, g.pitch, dot, scale);
 			if (g.trigger)
-				CenteredText(dl, ImGui::GetFont(), std::max(12.0f, 18.0f * scale), W * 0.5f, cy - 9.0f * scale, dot, "TRIGGER");
+				CenteredText(dl, ImGui::GetFont(), std::max(13.0f, 19.0f * scale), W * 0.5f, cy - 10.0f * scale, dot, "TRIGGER");
 		}
 
 		// Small pilot tag in the lower-left corner while the flight HUD is up.
-		void DrawWatermark(float W, float H)
+		void DrawWatermark(float H)
 		{
-			(void)W;
 			auto* dl = ImGui::GetForegroundDrawList();
 			auto* font = ImGui::GetFont();
 			const float scale = H / 1080.0f;
-			const float size = std::max(12.0f, 18.0f * scale);
-			const ImVec2 p{ std::floor(24.0f * scale), std::floor(H - size - 20.0f * scale) };
-			dl->AddText(font, size, { p.x + 1.5f, p.y + 1.5f }, kShadow, "SlowBlinkFPV");
-			dl->AddText(font, size, p, IM_COL32(235, 235, 225, 200), "SlowBlinkFPV");
+			const float size = std::max(13.0f, 19.0f * scale);
+			ShadowedText(dl, font, size, { std::floor(24.0f * scale), std::floor(H - size - 20.0f * scale) }, IM_COL32(235, 235, 225, 200), "SlowBlinkFPV");
 		}
 
 		// Calibration prompt: large centred text with a thin hold-progress bar under it.
@@ -195,13 +226,20 @@ namespace sf::overlay
 			auto* dl = ImGui::GetForegroundDrawList();
 			auto* font = ImGui::GetFont();
 			const float scale = H / 1080.0f;
-			const float size = std::max(18.0f, 34.0f * scale);
 			const float y = H * 0.40f;
-			const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, g.prompt.c_str());
-			const float pad = 18.0f * scale;
-			dl->AddRectFilled({ W * 0.5f - sz.x * 0.5f - pad, y - pad }, { W * 0.5f + sz.x * 0.5f + pad, y + sz.y + pad * 1.8f },
+			const float pad = 22.0f * scale;
+			const bool bar = g.promptProgress >= 0.0f;
+			float size = std::max(18.0f, 32.0f * scale);
+			ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, g.prompt.c_str());
+			if (const float room = W * 0.94f - 2.0f * pad; sz.x > room) {
+				size *= room / sz.x;
+				sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, g.prompt.c_str());
+			}
+			dl->AddRectFilled({ W * 0.5f - sz.x * 0.5f - pad, y - pad }, { W * 0.5f + sz.x * 0.5f + pad, y + sz.y + pad * (bar ? 1.8f : 1.0f) },
 				IM_COL32(0, 0, 0, 170), 6.0f * scale);
 			CenteredText(dl, font, size, W * 0.5f, y, kText, g.prompt.c_str());
+			if (!bar)
+				return;
 			const float half = std::max(60.0f, sz.x * 0.35f);
 			const float by = y + sz.y + pad * 0.9f;
 			BarShape(dl, W * 0.5f, by, half, std::max(5.0f, 8.0f * scale), kBack, true);
@@ -211,63 +249,78 @@ namespace sf::overlay
 					kStyles[std::clamp(g.kind, 0, 2)].fill, true);
 		}
 
+		// The veil follows the gauge, so it can't get stuck: without news it fades away by itself.
+		void DrawVeil(float W, float H)
+		{
+			if (g_veil > 0.0f)
+				ImGui::GetForegroundDrawList()->AddRectFilled({ 0, 0 }, { W, H }, IM_COL32(0, 0, 0, static_cast<int>(255.0f * g_veil)));
+		}
+
+		void Draw(IDXGISwapChain* a_chain, const Gauge& g, float a_dt)
+		{
+			if (!g_imguiTried) {
+				g_imguiTried = true;  // once: if it can't start, fly without a gauge
+				g_device->GetImmediateContext(&g_context);
+				ImGui::CreateContext();
+				ImGui::GetIO().IniFilename = nullptr;
+				ImGui::GetIO().LogFilename = nullptr;
+				ImFontConfig font{};
+				font.FontDataOwnedByAtlas = false;
+				ImGui::GetIO().Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kHudFont), sizeof(kHudFont), 24.0f, &font);
+				g_imguiReady = ImGui_ImplDX11_Init(g_device, g_context);
+			}
+			DXGI_SWAP_CHAIN_DESC desc{};
+			ID3D11Texture2D* back = nullptr;
+			if (!g_imguiReady || FAILED(a_chain->GetDesc(&desc)) ||
+				FAILED(a_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))))
+				return;
+			ID3D11RenderTargetView* rtv = nullptr;
+			if (SUCCEEDED(g_device->CreateRenderTargetView(back, nullptr, &rtv))) {
+				auto& io = ImGui::GetIO();
+				io.DisplaySize = { static_cast<float>(desc.BufferDesc.Width), static_cast<float>(desc.BufferDesc.Height) };
+				io.DeltaTime = a_dt;
+				ImGui_ImplDX11_NewFrame();
+				ImGui::NewFrame();
+				DrawVeil(io.DisplaySize.x, io.DisplaySize.y);
+				if (g.visible) {
+					DrawGauge(g, io.DisplaySize.x, io.DisplaySize.y, static_cast<float>(ImGui::GetTime()));
+					if (g.showSticks)
+						DrawSticks(g, io.DisplaySize.x, io.DisplaySize.y);
+					if (!g.prompt.empty())
+						DrawPrompt(g, io.DisplaySize.x, io.DisplaySize.y);
+					DrawWatermark(io.DisplaySize.y);
+				}
+				ImGui::Render();
+
+				ID3D11RenderTargetView* oldRtv = nullptr;
+				ID3D11DepthStencilView* oldDsv = nullptr;
+				g_context->OMGetRenderTargets(1, &oldRtv, &oldDsv);
+				g_context->OMSetRenderTargets(1, &rtv, nullptr);
+				ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+				g_context->OMSetRenderTargets(1, &oldRtv, oldDsv);
+				if (oldRtv)
+					oldRtv->Release();
+				if (oldDsv)
+					oldDsv->Release();
+				rtv->Release();
+			}
+			back->Release();
+		}
+
 		HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_self, UINT a_sync, UINT a_flags)
 		{
+			constexpr float kFadeOut = 0.12f, kFadeIn = 0.3f;  // s
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - std::exchange(g_lastFrame, now)).count(), 0.001f, 0.1f);
 			Gauge g;
 			{
 				std::lock_guard lk(g_lock);
-				g = g_gauge;
+				if (now - g_gaugeSet < std::chrono::milliseconds(500))
+					g = g_gauge;
 			}
-
-			if (g.visible && g_device) {
-				if (!g_imguiReady) {
-					g_device->GetImmediateContext(&g_context);
-					ImGui::CreateContext();
-					ImGui::GetIO().IniFilename = nullptr;
-					ImGui::GetIO().LogFilename = nullptr;
-					g_imguiReady = ImGui_ImplDX11_Init(g_device, g_context);
-				}
-
-				DXGI_SWAP_CHAIN_DESC desc{};
-				ID3D11Texture2D* back = nullptr;
-				if (g_imguiReady && SUCCEEDED(a_self->GetDesc(&desc)) &&
-					SUCCEEDED(a_self->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back)))) {
-					ID3D11RenderTargetView* rtv = nullptr;
-					if (SUCCEEDED(g_device->CreateRenderTargetView(back, nullptr, &rtv))) {
-						const auto now = std::chrono::steady_clock::now();
-						auto& io = ImGui::GetIO();
-						io.DisplaySize = { static_cast<float>(desc.BufferDesc.Width), static_cast<float>(desc.BufferDesc.Height) };
-						const float dt = g_lastFrame.time_since_epoch().count() ?
-						                     std::chrono::duration<float>(now - g_lastFrame).count() :
-						                     1.0f / 60.0f;
-						io.DeltaTime = std::clamp(dt, 1.0f / 1000.0f, 0.25f);
-						g_lastFrame = now;
-
-						ImGui_ImplDX11_NewFrame();
-						ImGui::NewFrame();
-						DrawGauge(g, io.DisplaySize.x, io.DisplaySize.y, static_cast<float>(ImGui::GetTime()));
-						if (g.showSticks)
-							DrawSticks(g, io.DisplaySize.x, io.DisplaySize.y);
-						if (!g.prompt.empty())
-							DrawPrompt(g, io.DisplaySize.x, io.DisplaySize.y);
-						DrawWatermark(io.DisplaySize.x, io.DisplaySize.y);
-						ImGui::Render();
-
-						ID3D11RenderTargetView* oldRtv = nullptr;
-						ID3D11DepthStencilView* oldDsv = nullptr;
-						g_context->OMGetRenderTargets(1, &oldRtv, &oldDsv);
-						g_context->OMSetRenderTargets(1, &rtv, nullptr);
-						ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-						g_context->OMSetRenderTargets(1, &oldRtv, oldDsv);
-						if (oldRtv)
-							oldRtv->Release();
-						if (oldDsv)
-							oldDsv->Release();
-						rtv->Release();
-					}
-					back->Release();
-				}
-			}
+			g_veil = g.veil ? std::min(1.0f, g_veil + dt / kFadeOut) : std::max(0.0f, g_veil - dt / kFadeIn);
+			if ((g.visible || g_veil > 0.0f) && g_device && !(a_flags & DXGI_PRESENT_TEST))
+				Draw(a_self, g, dt);
 			return g_origPresent(a_self, a_sync, a_flags);
 		}
 	}
@@ -291,5 +344,6 @@ namespace sf::overlay
 	{
 		std::lock_guard lk(g_lock);
 		g_gauge = a_gauge;
+		g_gaugeSet = std::chrono::steady_clock::now();
 	}
 }

@@ -1,7 +1,11 @@
 #include "Config.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
+#ifndef WIN32_LEAN_AND_MEAN
+#	define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
 #include <Windows.h>
 
 #include <algorithm>
@@ -20,67 +24,78 @@ namespace sf
 
 	namespace
 	{
-		std::string ReadStr(const std::string& ini, const char* sec, const char* key, const std::string& def)
+		// Full paths, so they still work if another mod changes the current folder. Wide, because the game
+		// can be in a folder whose name has no 8-bit form.
+		std::wstring g_ini, g_calibration;
+
+		std::wstring Widen(const std::string& s) { return { s.begin(), s.end() }; }  // ASCII only
+
+		std::string ReadStr(const std::wstring& ini, const char* section, const std::string& key, const std::string& def)
 		{
-			char buf[512]{};
-			GetPrivateProfileStringA(sec, key, def.c_str(), buf, sizeof(buf), ini.c_str());
-			std::string s(buf);
-			// strip trailing ; comments and whitespace
-			if (auto pos = s.find(';'); pos != std::string::npos)
-				s.erase(pos);
+			wchar_t wide[512]{};
+			GetPrivateProfileStringW(Widen(section).c_str(), Widen(key).c_str(), L"", wide, 512, ini.c_str());
+			char text[1024]{};
+			WideCharToMultiByte(CP_ACP, 0, wide, -1, text, sizeof(text) - 1, nullptr, nullptr);
+			std::string s(text);
+			if (const auto comment = s.find(';'); comment != std::string::npos)
+				s.erase(comment);
 			while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
 				s.pop_back();
+			return s.empty() ? def : s;
+		}
+
+		std::string Lower(std::string s)
+		{
+			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			return s;
 		}
 
-		double ReadF(const std::string& ini, const char* sec, const char* key, double def)
+		// A number, or the default if there isn't one there.
+		double ReadF(const std::wstring& ini, const char* section, const std::string& key, double def, double lo, double hi)
 		{
-			const auto s = ReadStr(ini, sec, key, "");
-			return s.empty() ? def : std::strtod(s.c_str(), nullptr);
+			const auto s = ReadStr(ini, section, key, "");
+			char* end = nullptr;
+			const double v = std::strtod(s.c_str(), &end);
+			return end == s.c_str() || !std::isfinite(v) ? def : std::clamp(v, lo, hi);
 		}
 
-		int ReadI(const std::string& ini, const char* sec, const char* key, int def)
+		int ReadI(const std::wstring& ini, const char* section, const std::string& key, int def, int lo, int hi)
 		{
-			const auto s = ReadStr(ini, sec, key, "");
-			return s.empty() ? def : std::atoi(s.c_str());
+			return static_cast<int>(std::lround(ReadF(ini, section, key, def, lo, hi)));
 		}
 
-		bool ReadB(const std::string& ini, const char* sec, const char* key, bool def)
+		bool ReadB(const std::wstring& ini, const char* section, const std::string& key, bool def)
 		{
-			auto s = ReadStr(ini, sec, key, "");
-			if (s.empty())
-				return def;
-			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			return s == "1" || s == "true" || s == "yes" || s == "on";
+			const auto s = Lower(ReadStr(ini, section, key, ""));
+			return s.empty() ? def : s == "1" || s == "true" || s == "yes" || s == "on";
 		}
 
-		AxisMap ReadAxis(const std::string& ini, const char* name, AxisMap def)
+		AxisMap ReadAxis(const std::wstring& ini, const std::string& name, AxisMap m)
 		{
-			const std::string k = name;
-			def.index = ReadI(ini, "Input", (k + "Axis").c_str(), def.index);
-			def.invert = ReadB(ini, "Input", (k + "Invert").c_str(), def.invert);
-			def.deadband = ReadF(ini, "Input", (k + "Deadband").c_str(), def.deadband);
-			def.center = ReadF(ini, "Input", (k + "Center").c_str(), def.center);
-			def.range = ReadF(ini, "Input", (k + "Range").c_str(), def.range);
-			if (std::fabs(def.range) < 1e-3)
-				def.range = 1.0;
-			return def;
+			m.index = ReadI(ini, "Input", name + "Axis", m.index, 0, 7);
+			m.invert = ReadB(ini, "Input", name + "Invert", m.invert);
+			m.deadband = ReadF(ini, "Input", name + "Deadband", m.deadband, 0.0, 0.5);
+			m.center = ReadF(ini, "Input", name + "Center", m.center, -1.0, 1.0);
+			m.range = ReadF(ini, "Input", name + "Range", m.range, -2.0, 2.0);
+			if (std::fabs(m.range) < 0.05)
+				m.range = 1.0;
+			return m;
 		}
 
-		// Formats: "none", "button:3", "axis:4", "axis:4:low"
-		SwitchSource ReadSwitch(const std::string& ini, const char* key)
+		// Formats: none | button:3 | axis:4 | axis:4:low | axis:4:on=1.00:off=-1.00
+		SwitchSource ReadSwitch(const std::wstring& ini, const char* key, SwitchSource s)
 		{
-			SwitchSource s{};
-			auto v = ReadStr(ini, "Input", key, "none");
-			std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (v.rfind("button:", 0) == 0) {
+			const auto v = Lower(ReadStr(ini, "Input", key, ""));
+			if (v.empty())
+				return s;
+			s = {};
+			if (v.starts_with("button:")) {
 				s.kind = SwitchSource::Kind::kButton;
 				s.index = std::atoi(v.c_str() + 7);
-			} else if (v.rfind("axis:", 0) == 0) {
+			} else if (v.starts_with("axis:")) {
 				s.kind = SwitchSource::Kind::kAxis;
 				s.index = std::atoi(v.c_str() + 5);
-				s.invert = v.find(":low") != std::string::npos;
-				if (s.invert)
+				if (v.find(":low") != std::string::npos)
 					s.on = -1.0;
 				if (const auto p = v.find(":on="); p != std::string::npos)
 					s.on = std::strtod(v.c_str() + p + 4, nullptr);
@@ -90,147 +105,126 @@ namespace sf
 			return s;
 		}
 
-		Rates ReadRates(const std::string& ini, const char* axis, Rates def)
+		std::string SwitchText(const SwitchSource& s)
 		{
-			const std::string a = axis;
-			def.rcRate = ReadF(ini, "Rates", (a + "RcRate").c_str(), def.rcRate);
-			def.superRate = ReadF(ini, "Rates", (a + "SuperRate").c_str(), def.superRate);
-			def.expo = ReadF(ini, "Rates", (a + "Expo").c_str(), def.expo);
-			return def;
+			char text[64] = "none";
+			if (s.kind == SwitchSource::Kind::kButton)
+				std::snprintf(text, sizeof(text), "button:%d", s.index);
+			else if (s.kind == SwitchSource::Kind::kAxis)
+				std::snprintf(text, sizeof(text), "axis:%d:on=%.2f:off=%.2f", s.index, s.on, s.off);
+			return text;
 		}
-	}
 
-	namespace
-	{
-		std::string g_calPath;
+		Rates ReadRates(const std::wstring& ini, const std::string& axis, Rates r)
+		{
+			r.rcRate = ReadF(ini, "Rates", axis + "RcRate", r.rcRate, 0.0, 3.0);
+			r.superRate = ReadF(ini, "Rates", axis + "SuperRate", r.superRate, 0.0, 0.99);
+			r.expo = ReadF(ini, "Rates", axis + "Expo", r.expo, 0.0, 1.0);
+			return r;
+		}
 
-		void LoadInput(Config& c, const std::string& ini)
+		void ReadControls(Config& c, const std::wstring& ini)
 		{
 			c.roll = ReadAxis(ini, "Roll", c.roll);
 			c.pitch = ReadAxis(ini, "Pitch", c.pitch);
 			c.throttle = ReadAxis(ini, "Throttle", c.throttle);
 			c.yaw = ReadAxis(ini, "Yaw", c.yaw);
-			if (!ReadStr(ini, "Input", "FireSwitch", "").empty())
-				c.fire = ReadSwitch(ini, "FireSwitch");
-			if (!ReadStr(ini, "Input", "DetonateSwitch", "").empty())
-				c.detonate = ReadSwitch(ini, "DetonateSwitch");
-		}
-
-		std::string SwitchText(const SwitchSource& s)
-		{
-			switch (s.kind) {
-			case SwitchSource::Kind::kButton:
-				return "button:" + std::to_string(s.index);
-			case SwitchSource::Kind::kAxis:
-				{
-					char b[64];
-					std::snprintf(b, sizeof(b), "axis:%d:on=%.2f:off=%.2f", s.index, s.on, s.off);
-					return b;
-				}
-			default:
-				return "none";
-			}
+			c.trigger = ReadSwitch(ini, "DetonateSwitch", c.trigger);
 		}
 	}
 
 	void SaveCalibration(const AxisMap& a_roll, const AxisMap& a_pitch, const AxisMap& a_yaw, const AxisMap& a_throttle,
-		const SwitchSource& a_fire, const SwitchSource& a_detonate)
+		const SwitchSource& a_trigger)
 	{
-		auto& c = GetConfig();
-		auto put = [&](const char* key, const std::string& v) { WritePrivateProfileStringA("Input", key, v.c_str(), g_calPath.c_str()); };
-		auto num = [](double d) { char b[32]; std::snprintf(b, sizeof(b), "%.4f", d); return std::string(b); };
-		auto axis = [&](const char* name, AxisMap m) {
-			const std::string k = name;
-			put((k + "Axis").c_str(), std::to_string(m.index));
-			put((k + "Invert").c_str(), "0");
-			put((k + "Center").c_str(), num(m.center));
-			put((k + "Range").c_str(), num(m.range));
+		const auto put = [](const std::string& key, const std::string& value) {
+			WritePrivateProfileStringW(L"Input", Widen(key).c_str(), Widen(value).c_str(), g_calibration.c_str());
 		};
-		axis("Roll", a_roll);
-		axis("Pitch", a_pitch);
-		axis("Yaw", a_yaw);
-		axis("Throttle", a_throttle);
-		put("FireSwitch", SwitchText(a_fire));
-		put("DetonateSwitch", SwitchText(a_detonate));
-		WritePrivateProfileStringA("Calibration", "Done", "1", g_calPath.c_str());
-
-		auto keepDeadband = [](AxisMap m, const AxisMap& old) { m.invert = false; m.deadband = old.deadband; return m; };
-		c.roll = keepDeadband(a_roll, c.roll);
-		c.pitch = keepDeadband(a_pitch, c.pitch);
-		c.yaw = keepDeadband(a_yaw, c.yaw);
-		c.throttle = keepDeadband(a_throttle, c.throttle);
-		c.fire = a_fire;
-		c.detonate = a_detonate;
+		const auto axis = [&](const std::string& name, const AxisMap& a_from, AxisMap& a_to) {
+			char number[32];
+			put(name + "Axis", std::to_string(a_from.index));
+			put(name + "Invert", "0");
+			std::snprintf(number, sizeof(number), "%.4f", a_from.center);
+			put(name + "Center", number);
+			std::snprintf(number, sizeof(number), "%.4f", a_from.range);
+			put(name + "Range", number);
+			const double deadband = a_to.deadband;
+			a_to = a_from;
+			a_to.deadband = deadband;
+		};
+		auto& c = GetConfig();
+		axis("Roll", a_roll, c.roll);
+		axis("Pitch", a_pitch, c.pitch);
+		axis("Yaw", a_yaw, c.yaw);
+		axis("Throttle", a_throttle, c.throttle);
+		put("DetonateSwitch", SwitchText(a_trigger));
+		WritePrivateProfileStringW(L"Calibration", L"Done", L"1", g_calibration.c_str());
+		// Asked for in the INI: done now, or it would run again every time the game starts.
+		if (c.calibrate)
+			WritePrivateProfileStringW(L"Input", L"Calibrate", L"0", g_ini.c_str());
+		c.trigger = a_trigger;
 		c.calibrate = false;
 		c.calibrated = true;
 	}
 
-	void LoadConfig(const std::string& ini)
+	void LoadConfig(const std::string& a_ini)
 	{
-		auto& c = GetConfig();
-		g_calPath = ini;
-		if (auto dot = g_calPath.rfind(".ini"); dot != std::string::npos)
-			g_calPath.insert(dot, "_Calibration");
+		wchar_t full[2048]{};
+		const DWORD length = GetFullPathNameW(Widen(a_ini).c_str(), 2048, full, nullptr);
+		g_ini = length > 0 && length < 2048 ? full : Widen(a_ini);
+		g_calibration = g_ini;
+		if (const auto dot = g_calibration.rfind(L".ini"); dot != std::wstring::npos)
+			g_calibration.insert(dot, L"_Calibration");
 
+		const auto& ini = g_ini;
+		auto& c = GetConfig();
+		c = {};
 		c.joystickName = ReadStr(ini, "Input", "JoystickName", c.joystickName);
-		c.joystickIndex = ReadI(ini, "Input", "JoystickIndex", c.joystickIndex);
+		c.joystickIndex = ReadI(ini, "Input", "JoystickIndex", c.joystickIndex, -1, 63);
 		c.allowGamepadFallback = ReadB(ini, "Input", "AllowGamepadFallback", c.allowGamepadFallback);
 		c.debugInput = ReadB(ini, "Input", "DebugInput", c.debugInput);
 		c.calibrate = ReadB(ini, "Input", "Calibrate", c.calibrate);
-		c.roll = ReadAxis(ini, "Roll", c.roll);
-		c.pitch = ReadAxis(ini, "Pitch", c.pitch);
-		c.throttle = ReadAxis(ini, "Throttle", c.throttle);
-		c.yaw = ReadAxis(ini, "Yaw", c.yaw);
-		c.arm = ReadSwitch(ini, "ArmSwitch");
-		c.detonate = ReadSwitch(ini, "DetonateSwitch");
-		c.abort = ReadSwitch(ini, "AbortSwitch");
-		c.fire = ReadSwitch(ini, "FireSwitch");
+		ReadControls(c, ini);
+		c.abort = ReadSwitch(ini, "AbortSwitch", c.abort);
 
 		auto& f = c.flight;
 		f.roll = ReadRates(ini, "Roll", f.roll);
 		f.pitch = ReadRates(ini, "Pitch", f.pitch);
 		f.yaw = ReadRates(ini, "Yaw", f.yaw);
-		f.massKg = ReadF(ini, "Quad", "MassKg", f.massKg);
-		f.maxThrustN = ReadF(ini, "Quad", "MaxThrustN", f.maxThrustN);
-		f.motorTau = ReadF(ini, "Quad", "MotorResponse", f.motorTau);
-		f.rateTau = ReadF(ini, "Quad", "RateResponse", f.rateTau);
-		f.gravity = ReadF(ini, "Quad", "Gravity", f.gravity);
-		f.dragQuad.x = ReadF(ini, "Quad", "DragSide", f.dragQuad.x);
-		f.dragQuad.y = ReadF(ini, "Quad", "DragForward", f.dragQuad.y);
-		f.dragQuad.z = ReadF(ini, "Quad", "DragVertical", f.dragQuad.z);
-		f.dragLinear = ReadF(ini, "Quad", "DragLinear", f.dragLinear);
-		f.throttleMid = ReadF(ini, "Quad", "ThrottleMid", f.throttleMid);
-		f.throttleExpo = ReadF(ini, "Quad", "ThrottleExpo", f.throttleExpo);
-		f.idleThrottle = ReadF(ini, "Quad", "IdleThrottle", f.idleThrottle);
-		f.cameraUptiltDeg = ReadF(ini, "Quad", "CameraUptiltDeg", f.cameraUptiltDeg);
+		f.massKg = ReadF(ini, "Quad", "MassKg", f.massKg, 0.05, 50.0);
+		f.maxThrustN = ReadF(ini, "Quad", "MaxThrustN", f.maxThrustN, 0.0, 5000.0);
+		f.motorTau = ReadF(ini, "Quad", "MotorResponse", f.motorTau, 0.001, 1.0);
+		f.rateTau = ReadF(ini, "Quad", "RateResponse", f.rateTau, 0.001, 1.0);
+		f.gravity = ReadF(ini, "Quad", "Gravity", f.gravity, 0.0, 50.0);
+		f.dragQuad.x = ReadF(ini, "Quad", "DragSide", f.dragQuad.x, 0.0, 10.0);
+		f.dragQuad.y = ReadF(ini, "Quad", "DragForward", f.dragQuad.y, 0.0, 10.0);
+		f.dragQuad.z = ReadF(ini, "Quad", "DragVertical", f.dragQuad.z, 0.0, 10.0);
+		f.dragLinear = ReadF(ini, "Quad", "DragLinear", f.dragLinear, 0.0, 10.0);
+		f.throttleMid = ReadF(ini, "Quad", "ThrottleMid", f.throttleMid, 0.01, 0.99);
+		f.throttleExpo = ReadF(ini, "Quad", "ThrottleExpo", f.throttleExpo, 0.0, 1.0);
+		f.idleThrottle = ReadF(ini, "Quad", "IdleThrottle", f.idleThrottle, 0.0, 0.5);
+		f.cameraUptiltDeg = ReadF(ini, "Quad", "CameraUptiltDeg", f.cameraUptiltDeg, -90.0, 90.0);
 
-		c.maxFlightSeconds = ReadF(ini, "Spell", "MaxFlightSeconds", c.maxFlightSeconds);
-		c.maxRangeMeters = ReadF(ini, "Spell", "MaxRangeMeters", c.maxRangeMeters);
-		c.collisionGraceSeconds = ReadF(ini, "Spell", "CollisionGraceSeconds", c.collisionGraceSeconds);
-		c.launchHeightMeters = ReadF(ini, "Spell", "LaunchHeightMeters", c.launchHeightMeters);
-		c.launchForwardMeters = ReadF(ini, "Spell", "LaunchForwardMeters", c.launchForwardMeters);
-		c.payloadSpell = ReadStr(ini, "Spell", "KamikazeSpell", c.payloadSpell);
-		c.weaponRangeMeters = ReadF(ini, "Spell", "WeaponRangeMeters", c.weaponRangeMeters);
-		c.iceSpell = ReadStr(ini, "Spell", "BlasterFallbackSpell", c.iceSpell);
-		c.fireRate = ReadF(ini, "Spell", "BlasterFireRate", c.fireRate);
+		constexpr double kNoLimit = 1e9;
+		c.maxFlightSeconds = ReadF(ini, "Spell", "MaxFlightSeconds", c.maxFlightSeconds, 0.0, kNoLimit);
+		c.maxRangeMeters = ReadF(ini, "Spell", "MaxRangeMeters", c.maxRangeMeters, 0.0, kNoLimit);
+		c.weaponRangeMeters = ReadF(ini, "Spell", "WeaponRangeMeters", c.weaponRangeMeters, 0.0, kNoLimit);
+		c.collisionGraceSeconds = ReadF(ini, "Spell", "CollisionGraceSeconds", c.collisionGraceSeconds, 0.0, 5.0);
+		c.launchHeightMeters = ReadF(ini, "Spell", "LaunchHeightMeters", c.launchHeightMeters, 0.5, 20.0);
+		c.launchForwardMeters = ReadF(ini, "Spell", "LaunchForwardMeters", c.launchForwardMeters, 0.0, 20.0);
+		c.kamikazeSpell = ReadStr(ini, "Spell", "KamikazeSpell", c.kamikazeSpell);
+		c.blasterFallbackSpell = ReadStr(ini, "Spell", "BlasterFallbackSpell", c.blasterFallbackSpell);
+		c.blasterFireRate = ReadF(ini, "Spell", "BlasterFireRate", c.blasterFireRate, 0.5, 20.0);
 		c.giveSpellOnLoad = ReadB(ini, "Spell", "GiveSpellOnLoad", c.giveSpellOnLoad);
 
-		c.slowBlinkEnabled = ReadB(ini, "SlowBlink", "Enabled", c.slowBlinkEnabled);
-		c.slowBlinkLocation = ReadStr(ini, "SlowBlink", "Location", c.slowBlinkLocation);
-		c.slowBlinkPlaceAt = ReadStr(ini, "SlowBlink", "PlaceAt", c.slowBlinkPlaceAt);
-		c.slowBlinkDistanceFeet = ReadF(ini, "SlowBlink", "DistanceFeet", c.slowBlinkDistanceFeet);
-		c.slowBlinkSideFeet = ReadF(ini, "SlowBlink", "SideFeet", c.slowBlinkSideFeet);
-		c.slowBlinkRobe = ReadStr(ini, "SlowBlink", "Robe", c.slowBlinkRobe);
-		c.campfireForm = ReadStr(ini, "SlowBlink", "CampfireForm", c.campfireForm);
-		c.cookingSpitForm = ReadStr(ini, "SlowBlink", "CookingSpitForm", c.cookingSpitForm);
-		c.invertCameraQuat = ReadB(ini, "Camera", "InvertCameraQuat", c.invertCameraQuat);
-
-		// The wizard's result overrides the stick/switch mapping above.
-		if (ReadB(g_calPath, "Calibration", "Done", false)) {
-			LoadInput(c, g_calPath);
-			c.roll.invert = c.pitch.invert = c.yaw.invert = c.throttle.invert = false;
-			c.calibrated = true;
-		}
+		c.rollView = ReadB(ini, "Camera", "RollView", c.rollView);
 		c.showSticks = ReadB(ini, "Camera", "ShowSticks", c.showSticks);
+
+		// The wizard's result overrides the stick and switch mapping above.
+		if (ReadB(g_calibration, "Calibration", "Done", false)) {
+			ReadControls(c, g_calibration);
+			// A throttle that rests at exactly zero was "calibrated" before the radio had sent anything (a
+			// fault in older builds): its bottom half does nothing. Run the wizard again.
+			c.calibrated = std::fabs(c.throttle.center) > 0.001;
+		}
 	}
 }

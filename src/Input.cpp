@@ -1,7 +1,11 @@
 #include "Input.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
+#ifndef WIN32_LEAN_AND_MEAN
+#	define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
 #define DIRECTINPUT_VERSION 0x0800
 #include <Windows.h>
 #include <Xinput.h>
@@ -27,6 +31,8 @@ namespace sf::input
 		IDirectInput8A* g_di{ nullptr };
 		IDirectInputDevice8A* g_dev{ nullptr };
 		std::string g_devName;
+		bool g_devWanted{ false };  // it's the one asked for, not just the best guess
+		RawState g_last{};          // the last real data from it
 		std::chrono::steady_clock::time_point g_lastScan{};
 
 		std::string Lower(std::string s)
@@ -81,7 +87,8 @@ namespace sf::input
 					Found f{ a_inst->guidInstance, a_inst->tszProductName };
 					IDirectInputDevice8A* dev = nullptr;
 					if (SUCCEEDED(g_di->CreateDevice(a_inst->guidInstance, &dev, nullptr))) {
-						DIDEVCAPS caps{ sizeof(DIDEVCAPS) };
+						DIDEVCAPS caps{};
+						caps.dwSize = sizeof(caps);
 						if (SUCCEEDED(dev->GetCapabilities(&caps))) {
 							f.axes = caps.dwAxes;
 							f.buttons = caps.dwButtons;
@@ -125,6 +132,8 @@ namespace sf::input
 				g_dev = nullptr;
 			}
 			g_devName.clear();
+			g_devWanted = false;
+			g_last = {};
 		}
 
 		bool Open(const Found& a_found)
@@ -165,6 +174,7 @@ namespace sf::input
 		{
 			const auto list = Enumerate();
 			const Found* pick = nullptr;
+			bool wanted = true;
 			if (sel.index >= 0 && sel.index < static_cast<int>(list.size())) {
 				pick = &list[sel.index];
 			} else {
@@ -173,6 +183,7 @@ namespace sf::input
 						pick = &f;
 						break;
 					}
+				wanted = pick != nullptr;
 				if (!pick)  // any non-gamepad controller (a radio with an unexpected name)
 					for (auto& f : list)
 						if (!LooksLikeGamepad(f.name) && f.axes >= 4) {
@@ -180,11 +191,37 @@ namespace sf::input
 							break;
 						}
 			}
-			if (pick)
-				Open(*pick);
+			if (pick && Open(*pick))
+				g_devWanted = wanted;
 		}
 
 		double Norm(LONG v) { return std::clamp(v / 1000.0, -1.0, 1.0); }
+
+		// False if the device has gone.
+		bool ReadDevice(RawState& out)
+		{
+			if (!g_dev)
+				return false;
+			g_dev->Poll();
+			DIJOYSTATE2 st{};
+			HRESULT hr = g_dev->GetDeviceState(sizeof(st), &st);
+			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
+				g_dev->Acquire();
+				hr = g_dev->GetDeviceState(sizeof(st), &st);
+			}
+			if (FAILED(hr))
+				return false;
+			const LONG raw[kNumAxes] = { st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1] };
+			for (int i = 0; i < kNumAxes; ++i)
+				out.axes[i] = Norm(raw[i]);
+			for (int b = 0; b < 32; ++b)
+				if (st.rgbButtons[b] & 0x80)
+					out.buttons |= 1u << b;
+			out.connected = true;
+			out.deviceName = g_devName;
+			KeepReal(out, g_last);
+			return true;
+		}
 
 		bool PollGamepad(RawState& out)
 		{
@@ -203,6 +240,7 @@ namespace sf::input
 				out.axes[5] = g.bLeftTrigger / 127.5 - 1.0;
 				out.buttons = g.wButtons;
 				out.connected = true;
+				out.live = true;
 				out.isGamepad = true;
 				out.deviceName = "Gamepad " + std::to_string(i);
 				return true;
@@ -222,10 +260,14 @@ namespace sf::input
 		return out;
 	}
 
-	void Reset()
+	void Prepare(const Selector& sel)
 	{
+		RawState now;
+		if (g_devWanted && ReadDevice(now))
+			return;
 		Close();
-		g_lastScan = {};
+		g_lastScan = std::chrono::steady_clock::now();
+		Select(sel);
 	}
 
 	bool Poll(const Selector& sel, RawState& out)
@@ -238,30 +280,10 @@ namespace sf::input
 		}
 
 		if (g_dev) {
-			g_dev->Poll();
-			DIJOYSTATE2 st{};
-			HRESULT hr = g_dev->GetDeviceState(sizeof(st), &st);
-			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
-				g_dev->Acquire();
-				hr = g_dev->GetDeviceState(sizeof(st), &st);
-			}
-			if (SUCCEEDED(hr)) {
-				out.axes[0] = Norm(st.lX);
-				out.axes[1] = Norm(st.lY);
-				out.axes[2] = Norm(st.lZ);
-				out.axes[3] = Norm(st.lRx);
-				out.axes[4] = Norm(st.lRy);
-				out.axes[5] = Norm(st.lRz);
-				out.axes[6] = Norm(st.rglSlider[0]);
-				out.axes[7] = Norm(st.rglSlider[1]);
-				for (int b = 0; b < 32; ++b)
-					if (st.rgbButtons[b] & 0x80)
-						out.buttons |= 1u << b;
-				out.connected = true;
-				out.deviceName = g_devName;
+			if (ReadDevice(out))
 				return true;
-			}
-			Close();  // unplugged / Bluetooth dropped; rescan later
+			Close();  // unplugged / Bluetooth dropped; look again later
+			out = {};
 		}
 
 		if (sel.allowGamepad)

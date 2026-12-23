@@ -10,9 +10,9 @@ namespace sf::overlay
 	struct Gauge
 	{
 		bool visible{ false };
+		bool veil{ false };          // fade the picture to black (while the way back home loads)
 		float fraction{ 1.0f };      // 1 = full flight time left, 0 = empty
 		float secondsLeft{ 0.0f };
-		bool armed{ false };
 		bool firing{ false };
 		int kind{ 0 };               // 0 Teleport, 1 Kamikaze, 2 Blaster (title + colour)
 		float distance{ 0 };         // metres from where it was cast
@@ -26,13 +26,14 @@ namespace sf::overlay
 		float roll{ 0 }, pitch{ 0 }, yaw{ 0 };  // -1..1 (pitch +1 = stick forward)
 		float throttle{ 0 };                    // 0..1
 
-		// Calibration wizard prompt (empty = none) and its hold progress 0..1.
+		// A message in the middle of the screen (empty = none), with a bar under it for progress 0..1.
 		std::string prompt;
-		float promptProgress{ 0 };
+		float promptProgress{ -1.0f };  // below 0 = no bar
 	};
 
 	// a_swapChain: IDXGISwapChain*, a_device: ID3D11Device*. Safe to call once at startup.
 	void Install(void* a_swapChain, void* a_device);
-	// Called from the game thread whenever the flight state changes (every frame while flying).
+	// Call every frame while flying, from the game thread. Without news for half a second (a menu, a
+	// loading screen) the gauge goes away by itself.
 	void SetGauge(const Gauge& a_gauge);
 }
