@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1246,12 +1247,17 @@ namespace sf::drone
 
 		void Launch(Kind a_kind)
 		{
-			if (g.phase != Phase::kIdle)
+			SKSE::log::info("Launching {}", KindName(a_kind));
+			if (g.phase != Phase::kIdle) {
+				SKSE::log::warn("Not launched: a flight is still {}", g.phase == Phase::kFlying ? "running" : "landing");
 				return;
+			}
 			auto player = RE::PlayerCharacter::GetSingleton();
 			auto cam = RE::PlayerCamera::GetSingleton();
-			if (!player || !cam)
+			if (!player || !cam) {
+				SKSE::log::warn("Not launched: no player or camera");
 				return;
+			}
 			if (InFreeCamera(cam)) {
 				Notify("Leave free camera (tfc) before casting");
 				return;
@@ -1361,6 +1367,8 @@ namespace sf::drone
 				// out of that camera, fly this frame from here so nothing freezes or skips.
 				if (g.phase == Phase::kFlying && !g.flown && !InFreeCamera(a_this) && !IsLoadingScreen())
 					Fly();
+				if (static bool seen = false; !std::exchange(seen, true))
+					SKSE::log::info("Camera update hook is running");
 				const auto now = clock::now();
 				const double dt = std::min(std::chrono::duration<double>(now - g.lastCamera).count(), 0.1);
 				g.lastCamera = now;
@@ -1502,6 +1510,26 @@ namespace sf::drone
 		};
 	}
 
+	namespace
+	{
+		// The camera update normally takes the launch within a frame. If it hasn't after a moment, launch
+		// from here so a cast is never silently lost.
+		void LaunchIfStillWaiting()
+		{
+			std::thread([]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(300));
+				if (g_launch.load() < 0)
+					return;
+				SKSE::GetTaskInterface()->AddTask([]() {
+					if (const int kind = g_launch.exchange(-1); kind >= 0) {
+						SKSE::log::warn("Camera update did not take the launch; launching from a task");
+						Launch(static_cast<Kind>(kind));
+					}
+				});
+			}).detach();
+		}
+	}
+
 	void InstallHooks()
 	{
 		FreeCameraHooks::Install();
@@ -1524,6 +1552,7 @@ namespace sf::drone
 	void RequestLaunch(Kind a_kind)
 	{
 		g_launch = static_cast<int>(a_kind);  // picked up after the next camera update
+		LaunchIfStillWaiting();
 	}
 
 	void OnLoadStart()
