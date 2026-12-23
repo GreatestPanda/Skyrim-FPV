@@ -118,7 +118,7 @@ def spel(form_id, mgef_id, key, name, desc) -> bytes:
         MAGICKA_COST,  # cost
         0x00000001,    # flags: manual cost calc
         0,             # type: Spell
-        0.5,           # charge time
+        0.2,           # charge time
         1,             # cast type: Fire and Forget
         0,             # delivery: Self
         0.0,           # cast duration

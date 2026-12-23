@@ -51,7 +51,8 @@ namespace sf::drone
 			RE::NiMatrix3 camRot{};  // columns: right, forward, up (Skyrim camera node axes)
 			Kind kind{ Kind::kTeleport };
 			bool triggerWas{ false };
-			bool triggerReady{ false };     // the trigger has been seen off since the cast
+			bool triggerReady{ false };     // the trigger has been off for a moment since the cast
+			double triggerOff{ 0 };
 
 			// --- FPV Blaster ---
 			RE::SpellItem* shot{ nullptr };
@@ -96,6 +97,7 @@ namespace sf::drone
 			// --- camera recovery ---
 			clock::time_point lastUpkeep{};
 			bool droppedByLoad{ false };
+			int viewFix{ 0 };           // frames until the view goes back to the one they had
 			double recover{ 0 };        // seconds left to get the normal view back after a load
 
 			// A shot asked for by the flight step, fired in the next player update.
@@ -980,7 +982,7 @@ namespace sf::drone
 		// their kill. True while it still needs them at the impact point.
 		bool UpdateBurst(RE::PlayerCharacter* a_player, double a_dt)
 		{
-			constexpr double kWatchSeconds = 2.5;
+			constexpr double kWatchSeconds = 1.2;
 			constexpr double kGiveUpSeconds = 3.0;
 			if (!g.burst)
 				return false;
@@ -1014,9 +1016,20 @@ namespace sf::drone
 
 		void FinishLanding()
 		{
-			ExitFreeCamera(RE::PlayerCamera::GetSingleton());
+			// The game shows one body per view, the arms or the whole figure, and only sorts that out when the
+			// view changes. Coming straight back to the same view leaves both showing, so go through the
+			// other one first; Frame() finishes the switch.
+			auto cam = RE::PlayerCamera::GetSingleton();
+			g.prevCamState.reset();
 			SetPlayerHidden(false);
 			SetPlayerEffectsHidden(false);
+			if (cam) {
+				if (g.wasThirdPerson)
+					cam->ForceFirstPerson();
+				else
+					cam->ForceThirdPerson();
+				g.viewFix = 3;
+			}
 			ClearFall();
 			g.fallGuard = 3.0;
 			g.checkIn = 1.2;
@@ -1039,7 +1052,7 @@ namespace sf::drone
 			constexpr double kRegisterAfter = 1.5;
 			constexpr double kDirectMoveAfter = 5.0;
 			constexpr double kMoveRetry = 3.0;
-			constexpr int kSettleFrames = 10;
+			constexpr int kSettleFrames = 4;
 
 			g.sinceMove += a_dt;
 			KeepPlayerSafe(player);
@@ -1295,7 +1308,11 @@ namespace sf::drone
 			crash::Step("flight");
 			// One trigger switch: land (Teleport), detonate (Kamikaze) or fire (Blaster). A switch left on
 			// from the last flight must not set off a Kamikaze on top of the caster.
-			g.triggerReady = g.triggerReady || !detonate;
+			// It must have been off for a while, not just once: a radio that has only just been read reports
+			// centred switches for the first few frames, whatever they're really set to.
+			constexpr double kArmSeconds = 0.6;
+			g.triggerOff = in.connected && !detonate ? g.triggerOff + a_dt : 0.0;
+			g.triggerReady = g.triggerReady || g.triggerOff > kArmSeconds;
 			const bool trigger = detonate && g.triggerReady;
 			if (detonate != g.triggerWas) {
 				g.triggerWas = detonate;
@@ -1306,6 +1323,7 @@ namespace sf::drone
 				UpdateBlaster(trigger || fire);
 			} else if (trigger) {
 				const auto fwd = fm.state.q.Rotate({ 0, 1, 0 });
+				SKSE::log::info("Ended by the trigger after {:.1f}s", g.flightTime);
 				Strike(after, velDir.Length() > 0.5f ? velDir : ToGame(fwd));
 				return;
 			}
@@ -1325,7 +1343,8 @@ namespace sf::drone
 					g.sweepFrom = after;
 				crash::Step("touching actors");
 				RE::NiPoint3 contact{};
-				if (TouchingActor(after, contact)) {
+				constexpr float kClearOfCaster = 350.0f;  // 5 m: not whoever is standing next to them
+				if ((after - g.home).Length() > kClearOfCaster && TouchingActor(after, contact)) {
 					Strike(contact, velDir);
 					return;
 				}
@@ -1341,6 +1360,7 @@ namespace sf::drone
 			const double distance = (fm.state.pos - g.originM).Length();
 			const double range = g.kind == Kind::kTeleport ? cfg.maxRangeMeters : cfg.weaponRangeMeters;
 			if (range > 0 && distance > range) {
+				SKSE::log::info("Out of range at {:.0f} m", distance);
 				if (g.kind == Kind::kKamikaze) {
 					Strike(after, velDir);
 				} else {
@@ -1364,6 +1384,8 @@ namespace sf::drone
 			gauge.fraction = static_cast<float>(1.0 - g.flightTime / std::max(1.0, cfg.maxFlightSeconds));
 			gauge.armed = true;
 			gauge.trigger = detonate;
+			if (detonate && !g.triggerReady && g.kind != Kind::kBlaster && g.flightTime > 1.0 && g.flightTime < 4.0)
+				gauge.prompt = "Trigger is still on. Flip it off to arm it";
 			gauge.firing = g.kind == Kind::kBlaster && (trigger || fire);
 			if (g.kind == Kind::kBlaster && g.shot)
 				gauge.weapon = g.shot->GetName();
@@ -1440,6 +1462,7 @@ namespace sf::drone
 
 			g.fireCooldown = 0;
 			g.triggerReady = false;
+			g.triggerOff = 0;
 			g.burst = false;
 			g.home = player->GetPosition();
 			g.shot = a_kind == Kind::kBlaster ? PickShot(player) : nullptr;
@@ -1452,6 +1475,7 @@ namespace sf::drone
 			g.sinceMove = 1e9;
 			g.fallGuard = 0;
 			g.checksLeft = 0;
+			g.viewFix = 0;
 			g.triggerWas = false;
 			g.flown = false;
 			g.shotWanted = false;
@@ -1580,6 +1604,12 @@ namespace sf::drone
 			if (g.phase != Phase::kIdle)
 				Upkeep(cam, dt);
 			else {
+				if (g.viewFix > 0 && --g.viewFix == 0) {
+					if (g.wasThirdPerson)
+						cam->ForceThirdPerson();
+					else
+						cam->ForceFirstPerson();
+				}
 				if (g.fallGuard > 0) {
 					g.fallGuard -= dt;
 					ClearFall();
@@ -1749,6 +1779,7 @@ namespace sf::drone
 		g.world = nullptr;
 		g.fallGuard = 0;
 		g.checksLeft = 0;
+		g.viewFix = 0;
 		g.phase = Phase::kIdle;
 		g.droppedByLoad = true;
 	}
