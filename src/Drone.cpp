@@ -56,6 +56,8 @@ namespace sf::drone
 			// --- FPV Blaster ---
 			RE::SpellItem* shot{ nullptr };
 			bool shotStreams{ false };      // concentration spell: follows the drone while held
+			RE::BSSoundHandle loop{};       // a held spell's sound
+			bool loopOn{ false };
 			RE::ProjectileHandle stream{};  // the flame or beam in the air right now
 
 			// --- FPV Kamikaze ---
@@ -651,11 +653,40 @@ namespace sf::drone
 			g.stream = {};
 		}
 
+		// One of the spell's own sounds, at a position. The caster is far overhead, so theirs wouldn't be heard.
+		bool StartSpellSound(RE::MagicSystem::SoundID a_id, const RE::NiPoint3& a_at, RE::BSSoundHandle& a_handle)
+		{
+			auto audio = RE::BSAudioManager::GetSingleton();
+			if (!audio || !g.shot)
+				return false;
+			for (auto effect : g.shot->effects) {
+				if (!effect || !effect->baseEffect)
+					continue;
+				for (const auto& pair : effect->baseEffect->effectSounds) {
+					if (pair.id != a_id || !pair.sound)
+						continue;
+					if (!audio->GetSoundHandle(a_handle, pair.sound) || !a_handle.IsValid())
+						return false;
+					a_handle.SetPosition(a_at);
+					return a_handle.Play();
+				}
+			}
+			return false;
+		}
+
+		void StopFiring()
+		{
+			StopStream();
+			if (g.loopOn)
+				g.loop.FadeOutAndRelease(150);
+			g.loopOn = false;
+		}
+
 		// Trigger held: shoot the chosen spell at the centre of the view.
 		void UpdateBlaster(bool a_trigger)
 		{
 			if (!a_trigger) {
-				StopStream();
+				StopFiring();
 				return;
 			}
 			if (!g.shot)
@@ -703,8 +734,16 @@ namespace sf::drone
 				StopStream();
 			RE::ProjectileHandle fired{};
 			RE::Projectile::Launch(&fired, launch);
-			if (g.shotStreams)
-				g.stream = fired;
+			if (!g.shotStreams) {
+				RE::BSSoundHandle once;
+				StartSpellSound(RE::MagicSystem::SoundID::kRelease, from, once);
+				return;
+			}
+			g.stream = fired;
+			if (g.loopOn)
+				g.loop.SetPosition(from);
+			else
+				g.loopOn = StartSpellSound(RE::MagicSystem::SoundID::kCastLoop, from, g.loop);
 		}
 
 		bool InFreeCamera(RE::PlayerCamera* a_cam)
@@ -1087,7 +1126,7 @@ namespace sf::drone
 				return;
 			g.phase = Phase::kEnding;
 			overlay::SetGauge({});
-			StopStream();
+			StopFiring();
 			if (g.kind == Kind::kTeleport)
 				BeginLanding(a_action == EndAction::kTeleport ? a_at : ToGame(g.fm.state.pos), a_dir);
 			else
@@ -1417,6 +1456,7 @@ namespace sf::drone
 			g.flown = false;
 			g.shotWanted = false;
 			g.stream = {};
+			g.loopOn = false;
 			g.recover = 0;
 			g.lastUpkeep = clock::now();
 			g.sweepFrom = start;
@@ -1704,6 +1744,7 @@ namespace sf::drone
 		overlay::SetGauge({});
 		SetPlayerHidden(false);
 		g.stream = {};
+		g.loopOn = false;
 		g.burst = false;
 		g.world = nullptr;
 		g.fallGuard = 0;
