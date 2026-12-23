@@ -7,7 +7,9 @@
 #include <SKSE/SKSE.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -36,6 +38,9 @@ namespace
 		if (!dir)
 			return;
 		auto path = *dir / "SkyrimFPV.log";
+		// Keep the last session's log: after a crash or freeze, that's the one that matters.
+		std::error_code ec;
+		std::filesystem::rename(path, *dir / "SkyrimFPV.previous.log", ec);
 		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
 		auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
 		log->set_level(spdlog::level::info);
@@ -133,6 +138,10 @@ namespace
 				SKSE::log::info("Skyrim FPV ready");
 				break;
 			}
+		case SKSE::MessagingInterface::kSaveGame:
+			if (sf::drone::IsActive())
+				SKSE::log::warn("Saved during a flight: that save may load with no body or world");
+			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
 			SKSE::log::info("Save is loading...");
 			sf::drone::OnLoadStart();

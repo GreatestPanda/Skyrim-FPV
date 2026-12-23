@@ -162,6 +162,9 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 - Steam Deck: `~/.local/share/Steam/steamapps/compatdata/489830/pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE/SkyrimFPV.log`
 - Windows: `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimFPV.log`
 
+The session before is kept next to it as `SkyrimFPV.previous.log`. After a crash, send that one if you have
+already started the game again.
+
 | Problem | Fix |
 |---|---|
 | Crash while loading, or nothing happens | SKSE or Address Library doesn't match your game version (check the installer's output) |
@@ -175,6 +178,7 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 - The view follows pitch and yaw, but **not roll** yet.
 - Skyrim only has collision in the area it has loaded. The mod loads ahead of you and never slows or stops
   your flight, so if your drive or CPU can't keep up you may briefly pass through things.
+- Autosave is off while you fly. Don't quicksave mid-flight: that save would load you in the air with no body.
 - Walled cities such as Whiterun are their own small worlds. Launch outside the gates for long flights.
 
 ---

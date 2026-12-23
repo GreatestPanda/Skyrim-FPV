@@ -10,6 +10,7 @@
 #include <SKSE/SKSE.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <format>
@@ -70,7 +71,8 @@ namespace sf::drone
 			bool guard{ false };        // cell states read sensibly at launch, so trust them
 			bool trustGrid{ false };    // same for the loaded grid's centre
 			double sinceMove{ 1e9 };    // seconds since the last handover
-			bool moveQueued{ false };
+			bool moveQueued{ false };   // handover to do once the camera update is over
+			RE::NiPoint3 moveTo{};
 			Vec3 lead{};                // how far ahead of the drone the player is carried (game units)
 			bool flown{ false };        // the flight already advanced this frame
 			RE::NiPoint3 ground{};      // last solid ground seen below; starts at the caster's feet
@@ -81,14 +83,18 @@ namespace sf::drone
 			double landingTime{ 0 };
 			int settled{ 0 };
 			bool landingFellBack{ false };
-			bool landingQueued{ false };
+			double landingLog{ 0 };
 			double fallGuard{ 0 };      // keep fall damage off for this long after landing
 
 			// --- camera recovery ---
 			clock::time_point lastCamera{};
-			bool cameraQueued{ false };
-			bool cleanQueued{ false };
 			bool droppedByLoad{ false };
+			double recover{ 0 };        // seconds left to get the normal view back after a load
+
+			// A shot asked for by the flight step, fired once the camera update is over.
+			bool shotWanted{ false };
+			bool shotCast{ false };
+			RE::NiPoint3 shotFrom{}, shotDir{};
 		} g;
 
 		RE::SpellItem* g_payload{ nullptr };
@@ -102,6 +108,46 @@ namespace sf::drone
 			clock::time_point at;
 		};
 		std::vector<SpentMuzzle> g_spent;
+
+		// Autosave settings as they were before the flight. A save made mid-flight holds a player who is
+		// hidden, in the air and in the drone camera, and loads broken.
+		std::vector<std::pair<RE::Setting*, RE::Setting::Data>> g_autosave;
+
+		template <class Collection>
+		void HoldAutosavesIn(Collection* a_collection)
+		{
+			if (!a_collection)
+				return;
+			for (auto setting : a_collection->settings) {
+				const std::string_view name = setting && setting->GetName() ? setting->GetName() : "";
+				if (!name.starts_with("bSaveOn") && !name.starts_with("fAutosaveEveryXMins"))
+					continue;
+				g_autosave.emplace_back(setting, setting->data);
+				if (name.front() == 'b')
+					setting->data.b = false;
+				else
+					setting->data.f = 0.0f;
+			}
+		}
+
+		void HoldAutosaves()
+		{
+			if (!g_autosave.empty())
+				return;
+			HoldAutosavesIn(RE::INIPrefSettingCollection::GetSingleton());
+			HoldAutosavesIn(RE::INISettingCollection::GetSingleton());
+			SKSE::log::info("Autosave off while flying ({} settings)", g_autosave.size());
+		}
+
+		void ReleaseAutosaves()
+		{
+			for (auto& [setting, value] : g_autosave)
+				setting->data = value;
+			g_autosave.clear();
+		}
+
+		// Set from the spell-cast event, on whatever thread that runs; -1 = nothing to launch.
+		std::atomic<int> g_launch{ -1 };
 
 		RE::NiPoint3 ToGame(const Vec3& m)
 		{
@@ -419,9 +465,6 @@ namespace sf::drone
 			auto world = HavokWorldAt(a_from);
 			if (!world)
 				return false;
-			// Cells attach on other threads while we fly; don't cast into a world being modified.
-			RE::BSReadLockGuard lock(world->worldLock);
-
 			RE::NiPoint3 from = a_from;
 			for (int i = 0; i < 12; ++i) {
 				RE::TESObjectREFR* ref = nullptr;
@@ -557,7 +600,7 @@ namespace sf::drone
 			g.muzzle = {};
 		}
 
-		// Deletes old markers. Main-thread task only.
+		// Deletes old markers.
 		void CleanMuzzles()
 		{
 			std::erase_if(g_spent, [](const SpentMuzzle& m) {
@@ -582,12 +625,10 @@ namespace sf::drone
 		{
 			if (!a_trigger) {
 				if (g.shotStreams && g.muzzle) {  // a stream lasts only as long as its marker: end it now
-					SKSE::GetTaskInterface()->AddTask([handle = g.muzzle]() {
-						if (auto ref = handle.get()) {
-							ref->Disable();
-							ref->SetDelete(true);
-						}
-					});
+					if (auto ref = g.muzzle.get()) {
+						ref->Disable();
+						ref->SetDelete(true);
+					}
 					g.muzzle = {};
 				}
 				return;
@@ -602,34 +643,43 @@ namespace sf::drone
 
 			const Vec3 fwd = g.fm.CameraOrientation().Rotate({ 0, 1, 0 });
 			const RE::NiPoint3 dir{ static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z) };
-			const RE::NiPoint3 from = ToGame(g.fm.state.pos) + dir * 60.0f;
-			SKSE::GetTaskInterface()->AddTask([from, dir, cast]() {
-				auto player = RE::PlayerCharacter::GetSingleton();
-				if (g.phase != Phase::kFlying || !player || !g.shot || !WorldReady(from))
+			g.shotFrom = ToGame(g.fm.state.pos) + dir * 60.0f;
+			g.shotDir = dir;
+			g.shotCast = g.shotCast || cast;
+			g.shotWanted = true;
+		}
+
+		void FireShot()
+		{
+			if (!std::exchange(g.shotWanted, false))
+				return;
+			const bool cast = std::exchange(g.shotCast, false);
+			const RE::NiPoint3 from = g.shotFrom, dir = g.shotDir;
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (g.phase != Phase::kFlying || !player || !g.shot || !WorldReady(from))
+				return;
+			// A fresh marker every so often, so it's never left behind in a cell that unloads.
+			constexpr float kMuzzleRange = 2000.0f;
+			auto muzzle = g.muzzle.get();
+			if (muzzle && (from - g.muzzleMade).Length() > kMuzzleRange) {
+				RetireMuzzle();
+				muzzle = nullptr;
+			}
+			if (!muzzle) {
+				auto base = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker);
+				muzzle = base ? player->PlaceObjectAtMe(base, false) : nullptr;
+				if (!muzzle)
 					return;
-				// A fresh marker every so often, so it's never left behind in a cell that unloads.
-				constexpr float kMuzzleRange = 2000.0f;
-				auto muzzle = g.muzzle.get();
-				if (muzzle && (from - g.muzzleMade).Length() > kMuzzleRange) {
-					RetireMuzzle();
-					muzzle = nullptr;
-				}
-				if (!muzzle) {
-					auto base = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker);
-					muzzle = base ? player->PlaceObjectAtMe(base, false) : nullptr;
-					if (!muzzle)
-						return;
-					g.muzzle = muzzle->GetHandle();
-					g.muzzleMade = from;
-				}
-				AimMuzzle(muzzle.get(), from, dir);
-				if (!cast)
-					return;
-				if (auto caster = muzzle->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant))
-					caster->CastSpellImmediate(g.shot, false, nullptr, 1.0f, false, 0.0f, player);
-				else
-					SKSE::log::warn("Blaster: marker has no magic caster");
-			});
+				g.muzzle = muzzle->GetHandle();
+				g.muzzleMade = from;
+			}
+			AimMuzzle(muzzle.get(), from, dir);
+			if (!cast)
+				return;
+			if (auto caster = muzzle->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant))
+				caster->CastSpellImmediate(g.shot, false, nullptr, 1.0f, false, 0.0f, player);
+			else
+				SKSE::log::warn("Blaster: marker has no magic caster");
 		}
 
 		bool InFreeCamera(RE::PlayerCamera* a_cam)
@@ -785,14 +835,7 @@ namespace sf::drone
 			if (!g.moveQueued && g.sinceMove > kHandoverInterval && GridLag(pos) > stream::kRecenterOvershoot) {
 				g.moveQueued = true;
 				g.sinceMove = 0;
-				// As a task: a handover can reset the camera, and we're inside the camera's own update.
-				SKSE::GetTaskInterface()->AddTask([pos]() {
-					g.moveQueued = false;
-					auto pc = RE::PlayerCharacter::GetSingleton();
-					// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
-					if (g.phase == Phase::kFlying && pc && WorldReady(pos))
-						MoveToProper(pc, pos);
-				});
+				g.moveTo = pos;
 			}
 		}
 
@@ -882,6 +925,7 @@ namespace sf::drone
 			ClearFall();
 			g.fallGuard = 3.0;
 			g.phase = Phase::kIdle;
+			ReleaseAutosaves();
 			SKSE::log::info("Landed");
 		}
 
@@ -894,9 +938,9 @@ namespace sf::drone
 			auto player = RE::PlayerCharacter::GetSingleton();
 			if (!player)
 				return;
-			constexpr double kLandingTimeout = 15.0;
+			constexpr double kLandingTimeout = 8.0;
 			constexpr double kStepInterval = 0.75;
-			constexpr double kDirectMoveAfter = 6.0;
+			constexpr double kDirectMoveAfter = 5.0;
 			constexpr double kMoveRetry = 3.0;
 			constexpr int kSettleFrames = 10;
 
@@ -924,6 +968,12 @@ namespace sf::drone
 
 			const bool ready = inPlace && WorldReady(g.landing) && player->Get3D(false) && player->GetCharController();
 			g.settled = ready ? g.settled + 1 : 0;
+			g.landingLog += a_dt;
+			if (!ready && g.landingLog > 1.0) {
+				g.landingLog = 0;
+				SKSE::log::info("Landing waits: in place {}, cell loaded {}, body {}, controller {}", inPlace, WorldReady(g.landing),
+					player->Get3D(false) != nullptr, player->GetCharController() != nullptr);
+			}
 			if (g.settled >= kSettleFrames) {
 				FinishLanding();
 			} else if (g.landingTime > kLandingTimeout) {
@@ -1083,7 +1133,7 @@ namespace sf::drone
 			if (++g.ticks == 1)
 				SKSE::log::info("Drone control running (input: {})", in.connected ? in.deviceName : "none");
 			g.logTimer += a_dt;
-			if (g.logTimer >= 5.0) {
+			if (g.logTimer >= (g.flightTime < 6.0 ? 0.5 : 5.0)) {
 				g.logTimer = 0;
 				SKSE::log::info("Flying {:.0f}s thr {:.2f} roll {:+.2f} pitch {:+.2f} yaw {:+.2f}", g.flightTime,
 					sticks.throttle, sticks.roll, sticks.pitch, sticks.yaw);
@@ -1256,6 +1306,9 @@ namespace sf::drone
 			g.sinceMove = 1e9;
 			g.fallGuard = 0;
 			g.flown = false;
+			g.moveQueued = false;
+			g.shotWanted = g.shotCast = false;
+			g.recover = 0;
 			g.lastCamera = clock::now();
 			// The caster is standing in a loaded cell. If the game's data doesn't say so, we're reading it
 			// wrong for this version, so carry the player without checking.
@@ -1269,6 +1322,7 @@ namespace sf::drone
 			}
 			SKSE::log::info("World streaming: cell checks {}, grid {}", g.guard ? "on" : "OFF", g.trustGrid ? "trusted" : "not used");
 			g.phase = Phase::kFlying;
+			HoldAutosaves();
 			SKSE::log::info("Entering drone camera");
 			if (!EnterFreeCamera(cam)) {
 				Notify("Skyrim FPV: could not take over the camera (see SkyrimFPV.log)");
@@ -1310,13 +1364,15 @@ namespace sf::drone
 				const auto now = clock::now();
 				const double dt = std::min(std::chrono::duration<double>(now - g.lastCamera).count(), 0.1);
 				g.lastCamera = now;
-				if (!g_spent.empty() && !g.cleanQueued && now - g_spent.front().at > std::chrono::seconds(10)) {
-					g.cleanQueued = true;
-					SKSE::GetTaskInterface()->AddTask([]() {
-						g.cleanQueued = false;
-						CleanMuzzles();
-					});
-				}
+				// Everything that changes the game happens here: on the main thread, with the camera's own
+				// update finished. SKSE tasks run on job threads, where moving the player or switching
+				// cameras can hang the game.
+				if (!g_spent.empty() && now - g_spent.front().at > std::chrono::seconds(10))
+					CleanMuzzles();
+				if (const int kind = g_launch.exchange(-1); kind >= 0)
+					Launch(static_cast<Kind>(kind));
+				if (g.recover > 0)
+					RecoverView(a_this, dt);
 				if (g.phase == Phase::kIdle) {
 					if (g.fallGuard > 0) {
 						g.fallGuard -= dt;
@@ -1324,7 +1380,9 @@ namespace sf::drone
 					}
 					return;
 				}
-				QueueUpkeep(a_this, dt);
+				Upkeep(a_this, dt);
+				if (g.phase == Phase::kIdle)
+					return;
 				auto root = a_this->cameraRoot;
 				if (!root)
 					return;
@@ -1334,24 +1392,40 @@ namespace sf::drone
 				root->Update(ud);
 			}
 
-			// Landing steps, and getting back into the free camera after a handover resets it.
-			static void QueueUpkeep(RE::PlayerCamera* a_cam, double a_dt)
+			static void Upkeep(RE::PlayerCamera* a_cam, double a_dt)
 			{
-				if (g.phase == Phase::kEnding && !g.landingQueued) {
-					g.landingQueued = true;
-					SKSE::GetTaskInterface()->AddTask([a_dt]() {
-						g.landingQueued = false;
-						UpdateLanding(a_dt);
-					});
-				} else if (g.phase == Phase::kFlying && !InFreeCamera(a_cam) && !g.cameraQueued && !IsLoadingScreen()) {
-					g.cameraQueued = true;
-					SKSE::GetTaskInterface()->AddTask([]() {
-						g.cameraQueued = false;
-						auto cam = RE::PlayerCamera::GetSingleton();
-						if (g.phase != Phase::kFlying || !cam || InFreeCamera(cam))
-							return;
-						EnterFreeCamera(cam, false);
-					});
+				if (g.phase == Phase::kEnding) {
+					UpdateLanding(a_dt);
+					return;
+				}
+				if (IsLoadingScreen())
+					return;
+				if (std::exchange(g.moveQueued, false)) {
+					auto player = RE::PlayerCharacter::GetSingleton();
+					// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
+					if (player && WorldReady(g.moveTo))
+						MoveToProper(player, g.moveTo);
+				}
+				FireShot();
+				if (!InFreeCamera(a_cam))  // a handover can reset the camera
+					EnterFreeCamera(a_cam, false);
+			}
+
+			// A save was loaded mid-flight. The normal view can only come back once the player has a body.
+			static void RecoverView(RE::PlayerCamera* a_cam, double a_dt)
+			{
+				if (g.phase != Phase::kIdle || IsLoadingScreen())
+					return;
+				auto player = RE::PlayerCharacter::GetSingleton();
+				if (!player || !player->Get3D(false))
+					return;
+				SetPlayerHidden(false);
+				if (InFreeCamera(a_cam)) {
+					ExitFreeCamera(a_cam);
+					g.recover -= a_dt;
+				} else {
+					SKSE::log::info("Normal view restored after loading");
+					g.recover = 0;
 				}
 			}
 
@@ -1449,11 +1523,13 @@ namespace sf::drone
 
 	void RequestLaunch(Kind a_kind)
 	{
-		SKSE::GetTaskInterface()->AddTask([a_kind]() { Launch(a_kind); });
+		g_launch = static_cast<int>(a_kind);  // picked up after the next camera update
 	}
 
 	void OnLoadStart()
 	{
+		g_launch = -1;
+		ReleaseAutosaves();
 		g_spent.clear();
 		if (g.phase == Phase::kIdle)
 			return;
@@ -1471,7 +1547,7 @@ namespace sf::drone
 	void OnLoadEnd()
 	{
 		if (std::exchange(g.droppedByLoad, false))
-			ExitFreeCamera(RE::PlayerCamera::GetSingleton());
+			g.recover = 10.0;
 	}
 
 	bool IsActive() { return g.phase != Phase::kIdle; }
