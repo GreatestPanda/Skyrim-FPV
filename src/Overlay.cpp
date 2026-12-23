@@ -37,9 +37,9 @@ namespace sf::overlay
 			ImU32 fillHi;
 		};
 		constexpr Style kStyles[3] = {
-			{ "FIRE FAIRY", IM_COL32(255, 140, 50, 235), IM_COL32(255, 220, 150, 255) },
-			{ "ICE FAIRY", IM_COL32(140, 210, 255, 235), IM_COL32(215, 245, 255, 255) },
-			{ "SLOWBLINKFPV", IM_COL32(185, 160, 255, 235), IM_COL32(240, 235, 255, 255) },
+			{ "FPV TELEPORT", IM_COL32(185, 160, 255, 235), IM_COL32(240, 235, 255, 255) },
+			{ "FPV KAMIKAZE", IM_COL32(255, 140, 50, 235), IM_COL32(255, 220, 150, 255) },
+			{ "FPV BLASTER", IM_COL32(140, 210, 255, 235), IM_COL32(215, 245, 255, 255) },
 		};
 		constexpr ImU32 kBack = IM_COL32(0, 0, 0, 150);
 		constexpr ImU32 kFrame = IM_COL32(210, 210, 200, 190);
@@ -68,6 +68,29 @@ namespace sf::overlay
 			dl->AddText(font, size, p, col, text);
 		}
 
+		// Distance meter: fills from the centre as the drone gets further away; pulses red near its limit.
+		void DrawRange(const Gauge& g, const Style& st, ImDrawList* dl, ImFont* font, float cx, float cy, float halfW, float barH,
+			float nameSize, float scale, float timeSec)
+		{
+			const float frac = std::clamp(g.distance / g.range, 0.0f, 1.0f);
+			const bool nearLimit = frac > 0.85f;
+			const int alpha = nearLimit ? static_cast<int>(150.0f + 90.0f * std::sin(timeSec * 10.0f)) : 235;
+			const ImU32 fill = nearLimit ? IM_COL32(225, 50, 40, alpha) : st.fill;
+
+			CenteredText(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 4.0f * scale, kText, st.title);
+			BarShape(dl, cx, cy, halfW, barH, kBack, true);
+			BarShape(dl, cx, cy, std::max(barH, halfW * frac) - 1.0f, barH - 3.0f * scale, fill, true);
+			BarShape(dl, cx, cy, halfW, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
+
+			char line[64];
+			std::snprintf(line, sizeof(line), "%.0f / %.0f m", g.distance, g.range);
+			const float subSize = std::max(12.0f, 18.0f * scale);
+			float y = cy + barH * 0.5f + 5.0f * scale;
+			CenteredText(dl, font, subSize, cx, y, kText, line);
+			if (!g.weapon.empty())
+				CenteredText(dl, font, subSize, cx, y + subSize + 3.0f * scale, g.firing ? st.fillHi : kFrame, g.weapon.c_str());
+		}
+
 		void DrawGauge(const Gauge& g, float W, float H, float timeSec)
 		{
 			const Style& st = kStyles[std::clamp(g.kind, 0, 2)];
@@ -84,11 +107,13 @@ namespace sf::overlay
 			const float barH = std::max(6.0f, 11.0f * scale);
 
 			const float nameSize = std::max(14.0f, 24.0f * scale);
+			if (g.range > 0.0f) {
+				DrawRange(g, st, dl, font, cx, cy, halfW, barH, nameSize, scale, timeSec);
+				return;
+			}
 			if (!g.showTimer) {
-				// Unlimited flight: just the fairy's name under the compass (and ICE while firing).
+				// Unlimited flight: just the spell's name under the compass.
 				CenteredText(dl, font, nameSize, cx, cy - nameSize * 0.5f, kText, st.title);
-				if (g.firing)
-					CenteredText(dl, font, std::max(12.0f, 18.0f * scale), cx, cy + nameSize * 0.6f, kFillHi, "ICE");
 				return;
 			}
 
@@ -114,22 +139,10 @@ namespace sf::overlay
 
 			char line[64];
 			const int s = static_cast<int>(std::ceil(std::max(0.0f, g.secondsLeft)));
-			std::snprintf(line, sizeof(line), "%d:%02d%s%s", s / 60, s % 60, "",
-				g.firing ? "   -   ICE" : "");
+			std::snprintf(line, sizeof(line), "%d:%02d", s / 60, s % 60);
 			const float subSize = std::max(12.0f, 18.0f * scale);
 			CenteredText(dl, font, subSize, cx, cy + barH * 0.5f + 5.0f * scale, kText, line);
 
-			// Fragile health: a short red bar under the timer, like a small health meter.
-			if (g.health >= 0.0f) {
-				const float hy = cy + barH * 0.5f + subSize + 14.0f * scale;
-				const float hHalf = halfW * 0.35f;
-				const float hH = std::max(4.0f, 7.0f * scale);
-				BarShape(dl, cx, hy, hHalf, hH, kBack, true);
-				const float hf = std::clamp(g.health, 0.0f, 1.0f);
-				if (hf > 0.0f)
-					BarShape(dl, cx, hy, std::max(hH, hHalf * hf) - 1.0f, hH - 2.0f * scale, IM_COL32(200, 40, 35, 235), true);
-				BarShape(dl, cx, hy, hHalf, hH, kFrame, false, std::max(1.0f, scale));
-			}
 		}
 
 		// One stick gimbal: a square with centre cross-hairs and a dot where the stick is.

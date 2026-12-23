@@ -4,6 +4,7 @@
 #include "FlightModel.h"
 #include "Input.h"
 #include "Overlay.h"
+#include "WorldStream.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -12,7 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <format>
-#include <thread>
+#include <utility>
+#include <vector>
 
 namespace sf::drone
 {
@@ -24,7 +26,6 @@ namespace sf::drone
 		constexpr std::uint32_t kPadRB = 0x0200;  // XInput right shoulder
 		constexpr std::uint32_t kPadLB = 0x0100;  // XInput left shoulder
 		constexpr RE::FormID kXMarker = 0x0000003B;
-		constexpr RE::FormID kPlayerFaction = 0x00000DB1;
 
 		enum class Phase { kIdle, kFlying, kEnding };
 
@@ -46,29 +47,61 @@ namespace sf::drone
 			RE::NiQuaternion camQ{};
 			RE::NiPoint3 camPos{};
 			RE::NiMatrix3 camRot{};  // columns: right, forward, up (Skyrim camera node axes)
-			RE::ObjectRefHandle shooter{};  // invisible marker the ice spikes are cast from (fallback)
-			RE::ActorHandle body{};         // the physical fairy the world can see and attack
-			float bodyMaxHealth{ 1.0f };
-			Kind kind{ Kind::kFire };
+			Kind kind{ Kind::kTeleport };
+			bool triggerReady{ false };     // the trigger has been seen off since the cast
+
+			// --- FPV Blaster ---
+			RE::SpellItem* shot{ nullptr };
+			bool shotStreams{ false };      // concentration spell: follows the drone while held
+			RE::ObjectRefHandle muzzle{};   // invisible marker the shots are cast from
+			RE::NiPoint3 muzzleMade{};
+
+			// --- FPV Kamikaze ---
+			bool burst{ false };            // Fire Storm still to be cast, or still burning
+			bool burstCast{ false };
+			RE::NiPoint3 burstAt{};
+			double burstTime{ 0 };
+			int burstFrames{ 0 };
+			RE::NiPoint3 home{};            // where the caster stood
 			double fireCooldown{ 0 };
+
+			// --- world streaming (SlowBlinkFPV) ---
+			RE::TESWorldSpace* world{ nullptr };  // remembered: an unloaded player has no cell to ask
+			bool guard{ false };        // cell states read sensibly at launch, so trust them
+			bool trustGrid{ false };    // same for the loaded grid's centre
+			double sinceMove{ 1e9 };    // seconds since the last handover
+			bool moveQueued{ false };
+			Vec3 lead{};                // how far ahead of the drone the player is carried (game units)
+			bool flown{ false };        // the flight already advanced this frame
+			RE::NiPoint3 ground{};      // last solid ground seen below; starts at the caster's feet
+			double groundTimer{ 0 };
+
+			// --- landing ---
+			RE::NiPoint3 landing{};
+			double landingTime{ 0 };
+			int settled{ 0 };
+			bool landingFellBack{ false };
+			bool landingQueued{ false };
+			double fallGuard{ 0 };      // keep fall damage off for this long after landing
+
+			// --- camera recovery ---
+			clock::time_point lastCamera{};
+			bool cameraQueued{ false };
+			bool cleanQueued{ false };
+			bool droppedByLoad{ false };
 		} g;
 
 		RE::SpellItem* g_payload{ nullptr };
 		RE::SpellItem* g_ice{ nullptr };
+		std::vector<RE::SpellItem*> g_ownSpells;
 
-		// "Skyrim.esm|0x023AA6" -> form
-		RE::TESForm* ParseForm(const std::string& a_spec)
+		// Markers that have finished casting, kept until their projectiles are gone.
+		struct SpentMuzzle
 		{
-			const auto bar = a_spec.find('|');
-			if (bar == std::string::npos)
-				return nullptr;
-			try {
-				const auto id = static_cast<RE::FormID>(std::stoul(a_spec.substr(bar + 1), nullptr, 16)) & 0x00FFFFFF;
-				return RE::TESDataHandler::GetSingleton()->LookupForm(id, a_spec.substr(0, bar));
-			} catch (...) {
-				return nullptr;
-			}
-		}
+			RE::ObjectRefHandle ref;
+			clock::time_point at;
+		};
+		std::vector<SpentMuzzle> g_spent;
 
 		RE::NiPoint3 ToGame(const Vec3& m)
 		{
@@ -153,9 +186,9 @@ namespace sf::drone
 			case Calibration::kRoll:
 				return "Push the RIGHT stick fully RIGHT and hold";
 			case Calibration::kFire:
-				return "Flip your ICE SPIKE switch (SD) ON - or wait to skip";
+				return "";
 			case Calibration::kDetonate:
-				return "Flip the switch you want for LAND HERE NOW - or wait to skip";
+				return "Flip your TRIGGER switch (land / detonate / fire) - or wait to skip";
 			default:
 				return "Calibration saved!";
 			}
@@ -166,7 +199,7 @@ namespace sf::drone
 		{
 			auto& c = g_cal;
 			c.timer += dt;
-			if (c.step == Calibration::kFire)  // SlowBlinkFPV has no ice spikes: skip that step
+			if (c.step == Calibration::kFire)  // one trigger does it all: skip the old fire switch
 				c.step = Calibration::kDetonate;
 
 			if (c.step == Calibration::kRest) {
@@ -293,10 +326,54 @@ namespace sf::drone
 		}
 
 		// Havok ray cast between two points in game units. Returns the hit point.
-		bool RaycastOnce(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit, RE::TESObjectREFR** a_hitRef,
-			RE::COL_LAYER* a_layer);
+		bool RaycastOnce(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit,
+			RE::TESObjectREFR** a_hitRef, RE::COL_LAYER* a_layer);
 
-		// Things the fairy can actually crash into: solid, visible world geometry and bodies.
+		// The cell at a position, if it is in the loaded grid.
+		RE::TESObjectCELL* LoadedCellAt(const RE::NiPoint3& a_pos)
+		{
+			auto tes = RE::TES::GetSingleton();
+			if (!tes)
+				return nullptr;
+			if (tes->interiorCell)
+				return tes->interiorCell;
+			auto grid = tes->gridCells;
+			if (!grid)
+				return nullptr;
+			const int cx = stream::CellIndex(a_pos.x), cy = stream::CellIndex(a_pos.y);
+			for (std::uint32_t x = 0; x < grid->length; ++x) {
+				for (std::uint32_t y = 0; y < grid->length; ++y) {
+					auto cell = grid->GetCell(x, y);
+					auto c = cell ? cell->GetCoordinates() : nullptr;
+					if (c && c->cellX == cx && c->cellY == cy)
+						return cell;
+				}
+			}
+			return nullptr;
+		}
+
+		bool CellReady(const RE::NiPoint3& a_pos)
+		{
+			auto cell = LoadedCellAt(a_pos);
+			return cell && (cell->IsInteriorCell() || cell->IsAttached());
+		}
+
+		// Is there a loaded world, with collision, at this position?
+		bool WorldReady(const RE::NiPoint3& a_pos) { return !g.guard || CellReady(a_pos); }
+
+		// Prefer the cell we're casting in: the player's own cell can lag behind and be unloaded, and
+		// an unloaded cell may have no physics world to give us.
+		RE::bhkWorld* HavokWorldAt(const RE::NiPoint3& a_pos)
+		{
+			if (auto cell = LoadedCellAt(a_pos); cell && (cell->IsInteriorCell() || cell->IsAttached()))
+				if (auto world = cell->GetbhkWorld())
+					return world;
+			auto player = RE::PlayerCharacter::GetSingleton();
+			auto cell = player ? player->GetParentCell() : nullptr;
+			return cell ? cell->GetbhkWorld() : nullptr;
+		}
+
+		// Things the drone can actually crash into: solid, visible world geometry and bodies.
 		// Trigger zones, invisible walls, critter/effect volumes and helper boxes are flown through.
 		bool IsSolid(RE::COL_LAYER a_layer)
 		{
@@ -336,46 +413,48 @@ namespace sf::drone
 			return !node || node->GetFlags().any(RE::NiAVObject::Flag::kHidden);
 		}
 
-		// Same, but passes through the fairy's own body and anything that isn't solid.
-		bool Raycast(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit)
+		// Same, but passes through the carried player and anything that isn't solid.
+		bool Raycast(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit, bool a_log = true)
 		{
-			auto body = g.body.get();
+			auto world = HavokWorldAt(a_from);
+			if (!world)
+				return false;
+			// Cells attach on other threads while we fly; don't cast into a world being modified.
+			RE::BSReadLockGuard lock(world->worldLock);
+
 			RE::NiPoint3 from = a_from;
-			for (int i = 0; i < 6; ++i) {
+			for (int i = 0; i < 12; ++i) {
 				RE::TESObjectREFR* ref = nullptr;
 				RE::COL_LAYER layer = RE::COL_LAYER::kUnidentified;
-				if (!RaycastOnce(from, a_to, a_hit, &ref, &layer))
+				if (!RaycastOnce(world, from, a_to, a_hit, &ref, &layer))
 					return false;
-				const bool ownBody = (body && ref == body.get()) || (ref && ref == RE::PlayerCharacter::GetSingleton());
+				const bool ownBody = ref && ref == RE::PlayerCharacter::GetSingleton();
 				if (!ownBody && IsSolid(layer) && !IsInvisibleBlocker(ref)) {
-					SKSE::log::info("Impact: layer {} ref {:08X} '{}'", static_cast<int>(layer), ref ? ref->GetFormID() : 0u,
-						ref && ref->GetBaseObject() ? ref->GetBaseObject()->GetName() : "");
+					if (a_log)
+						SKSE::log::info("Impact: layer {} ref {:08X} '{}'", static_cast<int>(layer), ref ? ref->GetFormID() : 0u,
+							ref && ref->GetBaseObject() ? ref->GetBaseObject()->GetName() : "");
 					return true;
 				}
 				RE::NiPoint3 dir = a_to - from;
-				if (dir.Unitize() < 1.0f)
-					return false;
-				from = a_hit + dir * (ownBody ? 25.0f : 5.0f);  // step past it and look again
+				dir.Unitize();
+				const float step = ownBody ? 25.0f : 5.0f;
+				if ((a_to - a_hit).Length() <= step)
+					return false;  // stepping on would pass the end and cast backwards
+				from = a_hit + dir * step;  // step past it and look again
 			}
 			return false;
 		}
 
-		bool RaycastOnce(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit, RE::TESObjectREFR** a_hitRef,
-			RE::COL_LAYER* a_layer)
+		bool RaycastOnce(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, RE::NiPoint3& a_hit,
+			RE::TESObjectREFR** a_hitRef, RE::COL_LAYER* a_layer)
 		{
-			auto player = RE::PlayerCharacter::GetSingleton();
-			auto cell = player ? player->GetParentCell() : nullptr;
-			auto world = cell ? cell->GetbhkWorld() : nullptr;
-			if (!world)
-				return false;
-
 			const float s = RE::bhkWorld::GetWorldScale();
 			RE::bhkPickData pick{};
 			pick.rayInput.from = RE::hkVector4(a_from.x * s, a_from.y * s, a_from.z * s, 0.0f);
 			pick.rayInput.to = RE::hkVector4(a_to.x * s, a_to.y * s, a_to.z * s, 0.0f);
 			pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kProjectile);  // hits bodies, like an arrow
 
-			if (!world->PickObject(pick) && !pick.rayOutput.HasHit())
+			if (!a_world->PickObject(pick) && !pick.rayOutput.HasHit())
 				return false;
 			if (!pick.rayOutput.HasHit())
 				return false;
@@ -391,17 +470,24 @@ namespace sf::drone
 			return true;
 		}
 
-		// True only when the fairy is actually touching a living actor's body (inside its outline).
+		// Solid ground (or a roof, or water) straight below a point.
+		bool FindGround(const RE::NiPoint3& a_from, RE::NiPoint3& a_ground)
+		{
+			constexpr float kProbeDepth = 60000.0f;
+			return Raycast(a_from, a_from - RE::NiPoint3{ 0.0f, 0.0f, kProbeDepth }, a_ground, false);
+		}
+
+		// True only when the drone is actually touching a living actor's body (inside its outline).
 		bool TouchingActor(const RE::NiPoint3& a_drone, RE::NiPoint3& a_contact)
 		{
 			auto lists = RE::ProcessLists::GetSingleton();
 			auto player = RE::PlayerCharacter::GetSingleton();
 			if (!lists || !player)
 				return false;
-			constexpr float kFairyRadius = 6.0f;  // ~9 cm
+			constexpr float kDroneRadius = 6.0f;  // ~9 cm
 			for (auto& handle : lists->highActorHandles) {
 				auto actor = handle.get();
-				if (!actor || actor.get() == player || actor->IsDead() || actor->GetHandle() == g.body)
+				if (!actor || actor.get() == player || actor->IsDead())
 					continue;
 				const auto pos = actor->GetPosition();
 				const float scale = actor->GetScale();
@@ -410,8 +496,8 @@ namespace sf::drone
 				const float halfW = 0.5f * std::max(bmax.x - bmin.x, bmax.y - bmin.y) * scale * 0.7f;  // trim the box to the body
 				const float height = (bmax.z - bmin.z) * scale;
 				const float dx = a_drone.x - pos.x, dy = a_drone.y - pos.y, dz = a_drone.z - pos.z;
-				if (dz >= -kFairyRadius && dz <= height + kFairyRadius &&
-					std::sqrt(dx * dx + dy * dy) <= halfW + kFairyRadius) {
+				if (dz >= -kDroneRadius && dz <= height + kDroneRadius &&
+					std::sqrt(dx * dx + dy * dy) <= halfW + kDroneRadius) {
 					SKSE::log::info("Impact: touched {:08X} '{}'", actor->GetFormID(), actor->GetName());
 					a_contact = a_drone;
 					return true;
@@ -420,47 +506,130 @@ namespace sf::drone
 			return false;
 		}
 
-		void Detonate(RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
+		// ---------------- FPV Blaster ----------------
+
+		// Can this spell be shot from a drone? It has to be aimed and launch something. That rules out
+		// self spells, bound weapons, summons, wards, cloaks and runes.
+		bool WorksInFlight(RE::SpellItem* a_spell)
 		{
-			auto player = RE::PlayerCharacter::GetSingleton();
-			auto markerBase = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker);
-			if (!player || !markerBase || !g_payload) {
-				SKSE::log::warn("Detonate skipped (player={}, marker={}, payload={})", player != nullptr,
-					markerBase != nullptr, g_payload != nullptr);
+			using A = RE::EffectSetting::Archetype;
+			if (!a_spell || a_spell->GetDelivery() != RE::MagicSystem::Delivery::kAimed)
+				return false;
+			const auto casting = a_spell->GetCastingType();
+			if (casting != RE::MagicSystem::CastingType::kFireAndForget && casting != RE::MagicSystem::CastingType::kConcentration)
+				return false;
+			bool launches = false;
+			for (auto effect : a_spell->effects) {
+				auto base = effect ? effect->baseEffect : nullptr;
+				if (!base)
+					continue;
+				switch (base->GetArchetype()) {
+				case A::kBoundWeapon:
+				case A::kSummonCreature:
+				case A::kTelekinesis:
+				case A::kGrabActor:
+					return false;
+				default:
+					break;
+				}
+				launches = launches || base->data.projectileBase;
+			}
+			return launches;
+		}
+
+		// The spell in the hand that isn't holding an FPV spell, or Ice Spike.
+		RE::SpellItem* PickShot(RE::PlayerCharacter* a_player)
+		{
+			const auto isOwn = [](RE::TESForm* f) { return f && std::ranges::find(g_ownSpells, f) != g_ownSpells.end(); };
+			auto left = a_player->GetEquippedObject(true);
+			auto right = a_player->GetEquippedObject(false);
+			auto other = isOwn(right) ? left : right;
+			auto spell = other && !isOwn(other) ? other->As<RE::SpellItem>() : nullptr;
+			const bool usable = WorksInFlight(spell);
+			SKSE::log::info("Blaster: other hand '{}' -> {}", other ? other->GetName() : "empty", usable ? "used" : "Ice Spike instead");
+			return usable ? spell : g_ice;
+		}
+
+		void RetireMuzzle()
+		{
+			if (g.muzzle)
+				g_spent.push_back({ g.muzzle, clock::now() });
+			g.muzzle = {};
+		}
+
+		// Deletes old markers. Main-thread task only.
+		void CleanMuzzles()
+		{
+			std::erase_if(g_spent, [](const SpentMuzzle& m) {
+				if (clock::now() - m.at < std::chrono::seconds(10))
+					return false;
+				if (auto ref = m.ref.get()) {
+					ref->Disable();
+					ref->SetDelete(true);
+				}
+				return true;
+			});
+		}
+
+		void AimMuzzle(RE::TESObjectREFR* a_muzzle, const RE::NiPoint3& a_from, const RE::NiPoint3& a_dir)
+		{
+			a_muzzle->SetPosition(a_from);
+			a_muzzle->data.angle = { std::asin(std::clamp(-a_dir.z, -1.0f, 1.0f)), 0.0f, std::atan2(a_dir.x, a_dir.y) };
+		}
+
+		// Trigger held: shoot the chosen spell at the centre of the view.
+		void UpdateBlaster(bool a_trigger)
+		{
+			if (!a_trigger) {
+				if (g.shotStreams && g.muzzle) {  // a stream lasts only as long as its marker: end it now
+					SKSE::GetTaskInterface()->AddTask([handle = g.muzzle]() {
+						if (auto ref = handle.get()) {
+							ref->Disable();
+							ref->SetDelete(true);
+						}
+					});
+					g.muzzle = {};
+				}
 				return;
 			}
-
-			if (a_dir.Unitize() < 1e-3f)
-				a_dir = { 0.0f, 0.0f, -1.0f };
-
-			auto marker = player->PlaceObjectAtMe(markerBase, false);
-			if (!marker)
+			if (!g.shot)
 				return;
+			const bool cast = g.fireCooldown <= 0.0;
+			if (!cast && !g.shotStreams)
+				return;
+			if (cast)
+				g.fireCooldown = g.shotStreams ? 1.0 : 1.0 / std::max(0.5, GetConfig().fireRate);
 
-			// Sit just short of the impact point, facing it, and cast the payload from there.
-			marker->SetPosition(a_at - a_dir * 40.0f);
-			marker->data.angle.x = std::asin(std::clamp(-a_dir.z, -1.0f, 1.0f));  // +x = pitch down
-			marker->data.angle.y = 0.0f;
-			marker->data.angle.z = std::atan2(a_dir.x, a_dir.y);  // clockwise from north
-
-			if (auto caster = marker->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant)) {
-				caster->CastSpellImmediate(g_payload, false, nullptr, 1.0f, false,
-					static_cast<float>(GetConfig().explosionDamage), player);
-			} else {
-				SKSE::log::warn("Marker has no magic caster; payload not cast");
-			}
-
-			// Clean the marker up once the projectile is long gone.
-			const auto handle = marker->GetHandle();
-			std::thread([handle]() {
-				std::this_thread::sleep_for(std::chrono::seconds(10));
-				SKSE::GetTaskInterface()->AddTask([handle]() {
-					if (auto ref = handle.get()) {
-						ref->Disable();
-						ref->SetDelete(true);
-					}
-				});
-			}).detach();
+			const Vec3 fwd = g.fm.CameraOrientation().Rotate({ 0, 1, 0 });
+			const RE::NiPoint3 dir{ static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z) };
+			const RE::NiPoint3 from = ToGame(g.fm.state.pos) + dir * 60.0f;
+			SKSE::GetTaskInterface()->AddTask([from, dir, cast]() {
+				auto player = RE::PlayerCharacter::GetSingleton();
+				if (g.phase != Phase::kFlying || !player || !g.shot || !WorldReady(from))
+					return;
+				// A fresh marker every so often, so it's never left behind in a cell that unloads.
+				constexpr float kMuzzleRange = 2000.0f;
+				auto muzzle = g.muzzle.get();
+				if (muzzle && (from - g.muzzleMade).Length() > kMuzzleRange) {
+					RetireMuzzle();
+					muzzle = nullptr;
+				}
+				if (!muzzle) {
+					auto base = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker);
+					muzzle = base ? player->PlaceObjectAtMe(base, false) : nullptr;
+					if (!muzzle)
+						return;
+					g.muzzle = muzzle->GetHandle();
+					g.muzzleMade = from;
+				}
+				AimMuzzle(muzzle.get(), from, dir);
+				if (!cast)
+					return;
+				if (auto caster = muzzle->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant))
+					caster->CastSpellImmediate(g.shot, false, nullptr, 1.0f, false, 0.0f, player);
+				else
+					SKSE::log::warn("Blaster: marker has no magic caster");
+			});
 		}
 
 		bool InFreeCamera(RE::PlayerCamera* a_cam)
@@ -527,161 +696,278 @@ namespace sf::drone
 
 		// The engine's real "move to" (what the console's moveto uses): hands the reference over to the
 		// right cell so the world, and its collision, load around it. TESObjectREFR::MoveTo_Impl.
+		// With a worldspace and no cell the engine finds and loads the cell itself. Never pass the
+		// player's old cell with a position outside it: the world then stays loaded around the old cell.
 		void MoveToProper(RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_pos)
 		{
 			using func_t = void (*)(RE::TESObjectREFR*, const RE::ObjectRefHandle&, RE::TESObjectCELL*, RE::TESWorldSpace*,
 				const RE::NiPoint3&, const RE::NiPoint3&);
 			static REL::Relocation<func_t> func{ RELOCATION_ID(56227, 56626) };
-			auto tes = RE::TES::GetSingleton();
-			RE::TESObjectCELL* cell = tes ? tes->GetCell(a_pos) : nullptr;
-			if (!cell)
-				cell = a_ref->GetParentCell();
-			func(a_ref, RE::ObjectRefHandle(), cell, a_ref->GetWorldspace(), a_pos, a_ref->data.angle);
-		}
-
-		// True when an exterior position lies in a different cell than the one the reference is in.
-		bool LeftCell(RE::TESObjectREFR* a_ref, const RE::NiPoint3& a_pos)
-		{
-			auto cell = a_ref->GetParentCell();
-			if (!cell || !cell->IsExteriorCell())
-				return false;
-			auto c = cell->GetCoordinates();
-			if (!c)
-				return false;
-			const int cx = static_cast<int>(std::floor(a_pos.x / 4096.0f));
-			const int cy = static_cast<int>(std::floor(a_pos.y / 4096.0f));
-			return c->cellX != cx || c->cellY != cy;
-		}
-
-		// Lightning Fairy: the player IS the fairy. Move the (hidden) character with it every frame so
-		// the world loads around it, keep them unhurt, and never let it count as a fall.
-		void CarryPlayer(const RE::NiPoint3& a_at)
-		{
-			auto player = RE::PlayerCharacter::GetSingleton();
-			if (!player)
+			RE::TESObjectCELL* cell = LoadedCellAt(a_pos);
+			if (cell && cell->IsExteriorCell() && !cell->IsAttached())
+				cell = nullptr;
+			RE::TESWorldSpace* world = cell && cell->IsInteriorCell() ? nullptr : g.world;
+			if (!cell && !world) {
+				SKSE::log::warn("Move skipped: no cell or worldspace for ({:.0f}, {:.0f})", a_pos.x, a_pos.y);
 				return;
-			const RE::NiPoint3 pos{ a_at.x, a_at.y, a_at.z - 64.0f };
-			static auto lastHandover = clock::now();
-			if (LeftCell(player, pos) && clock::now() - lastHandover > std::chrono::milliseconds(300)) {
-				lastHandover = clock::now();
-				MoveToProper(player, pos);  // crossing into a new cell: let the game load around us
-				SKSE::log::info("Lightning: handed player over to cell at ({:.0f}, {:.0f})", pos.x, pos.y);
-				// Moving the player resets the camera; put the fairy view straight back.
-				SKSE::GetTaskInterface()->AddTask([]() {
-					auto cam = RE::PlayerCamera::GetSingleton();
-					if (g.phase == Phase::kFlying && cam && !InFreeCamera(cam)) {
-						SKSE::log::info("Lightning: camera was reset by the move; re-entering");
-						EnterFreeCamera(cam, false);
-					}
-				});
-			} else {
-				player->SetPosition(pos, true);
 			}
+			SKSE::log::info("Moving player to ({:.0f}, {:.0f}, {:.0f}), cell {}", a_pos.x, a_pos.y, a_pos.z,
+				cell ? "loaded" : "not loaded yet");
+			func(a_ref, RE::ObjectRefHandle(), cell, world, a_pos, a_ref->data.angle);
+		}
+
+		bool IsLoadingScreen()
+		{
+			auto ui = RE::UI::GetSingleton();
+			return ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+		}
+
+		// How far a position is outside the cell the game thinks the player is in.
+		double PlayerCellLag(const RE::NiPoint3& a_pos)
+		{
+			auto tes = RE::TES::GetSingleton();
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (!tes || !player || tes->interiorCell)
+				return 0.0;
+			auto cell = player->GetParentCell();
+			auto c = cell ? cell->GetCoordinates() : nullptr;
+			return c ? stream::Overshoot(a_pos.x, a_pos.y, c->cellX, c->cellY) : 1e9;
+		}
+
+		// Same, also counting the centre of the loaded area. The game lets that centre trail a little.
+		double GridLag(const RE::NiPoint3& a_pos)
+		{
+			double lag = PlayerCellLag(a_pos);
+			if (auto tes = RE::TES::GetSingleton(); g.trustGrid && tes)
+				lag = std::max(lag, stream::Overshoot(a_pos.x, a_pos.y, tes->currentGridX, tes->currentGridY));
+			return lag;
+		}
+
+		RE::NiPoint3 LoadedPointTowards(RE::PlayerCharacter* a_player, const RE::NiPoint3& a_target)
+		{
+			const auto toVec = [](const RE::NiPoint3& p) { return Vec3{ p.x, p.y, p.z }; };
+			const auto toPoint = [](const Vec3& v) {
+				return RE::NiPoint3{ static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z) };
+			};
+			return toPoint(stream::Anchor(toVec(a_player->GetPosition()), toVec(a_target),
+				[&](const Vec3& p) { return WorldReady(toPoint(p)); }));
+		}
+
+		void KeepPlayerSafe(RE::PlayerCharacter* a_player)
+		{
 			SetPlayerHidden(true);
 			ClearFall();
-			auto* av = player->AsActorValueOwner();
+			auto* av = a_player->AsActorValueOwner();
 			const float missing = av->GetPermanentActorValue(RE::ActorValue::kHealth) - av->GetActorValue(RE::ActorValue::kHealth);
 			if (missing > 0.0f)
 				av->RestoreActorValue(RE::ActorValue::kHealth, missing);
 		}
 
-		// Lightning Fairy: carry the caster to where the fairy struck, a little short of the surface.
-		void Teleport(RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
+		// Moves the hidden player along with the drone every frame so the world loads around it, keeps
+		// them unhurt, and never lets it count as a fall.
+		void CarryPlayer(const RE::NiPoint3& a_at, double a_dt)
 		{
 			auto player = RE::PlayerCharacter::GetSingleton();
 			if (!player)
 				return;
-			if (a_dir.Unitize() < 1e-3f)
-				a_dir = { 0.0f, 0.0f, -1.0f };
-			RE::NiPoint3 dest = a_at - a_dir * 50.0f;  // step back out of the wall / ground
-			dest.z += 20.0f;
-			MoveToProper(player, dest);  // proper cell handover, so landing somewhere new is safe
-			SKSE::log::info("Lightning Fairy teleport to ({:.0f}, {:.0f}, {:.0f})", dest.x, dest.y, dest.z);
+			if (auto world = player->GetWorldspace())
+				g.world = world;
+			// Carried ahead of the drone, but only ever through loaded cells.
+			const Vec3 velocity = g.fm.state.vel * kUnitsPerMeter;
+			g.lead = stream::UpdateLead(g.lead, velocity, a_dt);
+			const RE::NiPoint3 pos = LoadedPointTowards(player,
+				{ a_at.x + static_cast<float>(g.lead.x), a_at.y + static_cast<float>(g.lead.y), a_at.z - 64.0f });
+			player->SetPosition(pos, true);
+			KeepPlayerSafe(player);
+
+			constexpr double kHandoverInterval = 0.75;
+			g.sinceMove += a_dt;
+			if (!g.moveQueued && g.sinceMove > kHandoverInterval && GridLag(pos) > stream::kRecenterOvershoot) {
+				g.moveQueued = true;
+				g.sinceMove = 0;
+				// As a task: a handover can reset the camera, and we're inside the camera's own update.
+				SKSE::GetTaskInterface()->AddTask([pos]() {
+					g.moveQueued = false;
+					auto pc = RE::PlayerCharacter::GetSingleton();
+					// Only into a loaded cell: anything else would bring up a loading screen mid-flight.
+					if (g.phase == Phase::kFlying && pc && WorldReady(pos))
+						MoveToProper(pc, pos);
+				});
+			}
 		}
 
-		enum class EndAction { kFade, kExplode, kTeleport };
+		// Decides where the player will stand: the ground under the drone, else the last ground it saw.
+		void BeginLanding(RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
+		{
+			RE::NiPoint3 dest = a_at;
+			if (a_dir.Unitize() > 1e-3f) {
+				dest = a_at - a_dir * 50.0f;  // step back out of the wall / ground
+				dest.z += 20.0f;
+			}
+			RE::NiPoint3 ground{};
+			bool found = WorldReady(dest) && FindGround(dest, ground);
+			if (!found && WorldReady(dest))  // under the terrain (it loaded after we passed): look from above
+				found = FindGround(dest + RE::NiPoint3{ 0.0f, 0.0f, 20000.0f }, ground);
+			g.landing = found ? ground : g.ground;
+			g.landing.z += 10.0f;
+			g.landingTime = 0;
+			g.settled = 0;
+			g.landingFellBack = !found;
+			g.burst = false;
+			g.sinceMove = 1e9;
+			SKSE::log::info("Landing at ({:.0f}, {:.0f}, {:.0f}){}", g.landing.x, g.landing.y, g.landing.z,
+				found ? "" : " - no ground below, using the last ground seen");
+		}
 
-		// Leaves drone mode on the next main-thread task (never toggle the camera from inside its update).
+		// Kamikaze and Blaster: the caster goes back to where they stood, after the Fire Storm if there is one.
+		void BeginReturn(bool a_burst, RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
+		{
+			g.landing = g.home;
+			g.landing.z += 2.0f;
+			g.landingTime = 0;
+			g.settled = 0;
+			g.landingFellBack = true;
+			g.sinceMove = 1e9;
+			g.burst = a_burst;
+			g.burstCast = false;
+			g.burstTime = 0;
+			g.burstFrames = 0;
+			if (a_burst) {
+				a_dir.Unitize();
+				g.burstAt = a_at - a_dir * 40.0f;
+				g.camPos = a_at - a_dir * 450.0f;  // step back along the way it came, to see the blast
+			}
+		}
+
+		// The caster is with the drone, so they cast the real Fire Storm there themselves: their perks,
+		// their kill. True while it still needs them at the impact point.
+		bool UpdateBurst(RE::PlayerCharacter* a_player, double a_dt)
+		{
+			constexpr double kWatchSeconds = 2.5;
+			constexpr double kGiveUpSeconds = 3.0;
+			if (!g.burst)
+				return false;
+			g.burstTime += a_dt;
+			if (WorldReady(g.burstAt)) {
+				a_player->SetPosition(g.burstAt, true);
+				// One frame to arrive, then cast.
+				if (!g.burstCast && ++g.burstFrames >= 2 && a_player->Get3D(false)) {
+					auto caster = a_player->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant);
+					if (caster && g_payload) {
+						caster->CastSpellImmediate(g_payload, false, a_player, 1.0f, false, 0.0f, a_player);
+						SKSE::log::info("{} cast at ({:.0f}, {:.0f}, {:.0f})", g_payload->GetName(), g.burstAt.x, g.burstAt.y, g.burstAt.z);
+					} else {
+						SKSE::log::error("Kamikaze spell not cast (caster {}, spell {})", caster != nullptr, g_payload != nullptr);
+					}
+					g.burstCast = true;
+					g.burstTime = 0;
+				}
+			}
+			if (g.burstTime > (g.burstCast ? kWatchSeconds : kGiveUpSeconds)) {
+				if (!g.burstCast)
+					SKSE::log::error("Kamikaze spell not cast: the impact point never loaded");
+				if (g.burstCast && g_payload) {  // nothing of it may follow the caster home
+					auto handle = a_player->GetHandle();
+					a_player->AsMagicTarget()->DispelEffect(g_payload, handle);
+				}
+				g.burst = false;
+			}
+			return g.burst;
+		}
+
+		void FinishLanding()
+		{
+			ExitFreeCamera(RE::PlayerCamera::GetSingleton());
+			SetPlayerHidden(false);
+			ClearFall();
+			g.fallGuard = 3.0;
+			g.phase = Phase::kIdle;
+			SKSE::log::info("Landed");
+		}
+
+		// Runs once a frame after a flight. The camera is only handed back when the world around the
+		// landing spot, and the player's own body, are loaded: doing it sooner can crash the game.
+		void UpdateLanding(double a_dt)
+		{
+			if (g.phase != Phase::kEnding || IsLoadingScreen())
+				return;
+			auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player)
+				return;
+			constexpr double kLandingTimeout = 15.0;
+			constexpr double kStepInterval = 0.75;
+			constexpr double kDirectMoveAfter = 6.0;
+			constexpr double kMoveRetry = 3.0;
+			constexpr int kSettleFrames = 10;
+
+			g.sinceMove += a_dt;
+			KeepPlayerSafe(player);
+			if (UpdateBurst(player, a_dt))
+				return;
+			g.landingTime += a_dt;
+
+			const bool inPlace = PlayerCellLag(g.landing) <= 0.0;
+			if (inPlace) {
+				player->SetPosition(g.landing, true);
+			} else if (g.landingTime < kDirectMoveAfter) {
+				// Hop there through loaded cells, letting the world load along the way: no loading screen.
+				const RE::NiPoint3 step = LoadedPointTowards(player, g.landing);
+				player->SetPosition(step, true);
+				if (g.sinceMove > kStepInterval && PlayerCellLag(step) > 0.0 && WorldReady(step)) {
+					g.sinceMove = 0;
+					MoveToProper(player, step);
+				}
+			} else if (g.sinceMove > kMoveRetry) {
+				g.sinceMove = 0;
+				MoveToProper(player, g.landing);
+			}
+
+			const bool ready = inPlace && WorldReady(g.landing) && player->Get3D(false) && player->GetCharController();
+			g.settled = ready ? g.settled + 1 : 0;
+			if (g.settled >= kSettleFrames) {
+				FinishLanding();
+			} else if (g.landingTime > kLandingTimeout) {
+				if (!g.landingFellBack) {
+					SKSE::log::warn("Landing spot did not load; using the last ground seen");
+					g.landing = g.ground;
+					g.landing.z += 10.0f;
+					g.landingFellBack = true;
+					g.landingTime = 0;
+					g.sinceMove = 1e9;
+				} else {
+					SKSE::log::error("Landing timed out; handing back control anyway");
+					FinishLanding();
+				}
+			}
+		}
+
+		enum class EndAction { kFade, kBurst, kTeleport };
+
+		// Ends the flight. UpdateLanding finishes it over the next frames.
 		void EndFlight(EndAction a_action, RE::NiPoint3 a_at = {}, RE::NiPoint3 a_dir = {})
 		{
 			if (g.phase != Phase::kFlying)
 				return;
 			g.phase = Phase::kEnding;
 			overlay::SetGauge({});
-			SKSE::GetTaskInterface()->AddTask([a_action, a_at, a_dir]() {
-				if (auto s = g.shooter.get()) {
-					s->Disable();
-					s->SetDelete(true);
-				}
-				g.shooter = {};
-				if (auto b = g.body.get()) {
-					b->Disable();
-					b->SetDelete(true);
-				}
-				g.body = {};
-				auto cam = RE::PlayerCamera::GetSingleton();
-				ExitFreeCamera(cam);
-				if (g.kind == Kind::kLightning) {
-					SetPlayerHidden(false);
-					ClearFall();
-					// Keep clearing for a couple of seconds while they settle on the ground.
-					std::thread([]() {
-						for (int i = 0; i < 20; ++i) {
-							std::this_thread::sleep_for(std::chrono::milliseconds(100));
-							SKSE::GetTaskInterface()->AddTask([]() { ClearFall(); });
-						}
-					}).detach();
-				}
-				g.phase = Phase::kIdle;
-				if (a_action == EndAction::kExplode)
-					Detonate(a_at, a_dir);
-				else if (a_action == EndAction::kTeleport)
-					Teleport(a_at, a_dir);
-			});
+			RetireMuzzle();
+			if (g.kind == Kind::kTeleport)
+				BeginLanding(a_action == EndAction::kTeleport ? a_at : ToGame(g.fm.state.pos), a_dir);
+			else
+				BeginReturn(a_action == EndAction::kBurst, a_at, a_dir);
 		}
 
-		// Casts one ice spike from just in front of the fairy, along the camera's line of sight.
-		void FireIce()
-		{
-			if (!g_ice)
-				return;
-			const Vec3 fwd = g.fm.CameraOrientation().Rotate({ 0, 1, 0 });
-			RE::NiPoint3 dir{ static_cast<float>(fwd.x), static_cast<float>(fwd.y), static_cast<float>(fwd.z) };
-			const RE::NiPoint3 from = ToGame(g.fm.state.pos) + dir * 60.0f;
-			SKSE::GetTaskInterface()->AddTask([from, dir]() {
-				auto player = RE::PlayerCharacter::GetSingleton();
-				if (!player || !g_ice)
-					return;
-				// Cast by the fairy itself, so whatever it hits turns on the fairy.
-				if (auto body = g.body.get()) {
-					body->data.angle = { std::asin(std::clamp(-dir.z, -1.0f, 1.0f)), 0.0f, std::atan2(dir.x, dir.y) };
-					if (auto caster = body->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant)) {
-						caster->CastSpellImmediate(g_ice, false, nullptr, 1.0f, false, 0.0f, body.get());
-						return;
-					}
-				}
-				auto ref = g.shooter.get();
-				if (!ref)
-					return;
-				ref->SetPosition(from);
-				ref->data.angle = { std::asin(std::clamp(-dir.z, -1.0f, 1.0f)), 0.0f, std::atan2(dir.x, dir.y) };
-				if (auto caster = ref->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant))
-					caster->CastSpellImmediate(g_ice, false, nullptr, 1.0f, false, 0.0f, player);
-			});
-		}
-
-		// What the current fairy does when it strikes something (or its switch is flipped).
+		// What the drone does when it hits something.
 		void Strike(RE::NiPoint3 a_at, RE::NiPoint3 a_dir)
 		{
 			switch (g.kind) {
-			case Kind::kFire:
-				EndFlight(EndAction::kExplode, a_at, a_dir);
-				break;
-			case Kind::kLightning:
+			case Kind::kTeleport:
 				EndFlight(EndAction::kTeleport, a_at, a_dir);
 				break;
-			case Kind::kIce:
-				Notify("The ice fairy shatters");
+			case Kind::kKamikaze:
+				EndFlight(EndAction::kBurst, a_at, a_dir);
+				break;
+			case Kind::kBlaster:
 				EndFlight(EndAction::kFade);
 				break;
 			}
@@ -707,6 +993,22 @@ namespace sf::drone
 				g.camRot.entry[1][c] = static_cast<float>(axes[c].y);
 				g.camRot.entry[2][c] = static_cast<float>(axes[c].z);
 			}
+		}
+
+		// One line that shows whether the world is keeping up with the drone.
+		void LogWorld(const RE::NiPoint3& a_pos)
+		{
+			auto tes = RE::TES::GetSingleton();
+			auto player = RE::PlayerCharacter::GetSingleton();
+			auto here = LoadedCellAt(a_pos);
+			auto cell = player ? player->GetParentCell() : nullptr;
+			auto c = cell ? cell->GetCoordinates() : nullptr;
+			RE::NiPoint3 ground{};
+			const bool found = FindGround(a_pos, ground);
+			SKSE::log::info("World: drone cell ({}, {}) state {} | player cell ({}, {}) | grid ({}, {}) | physics {} | ground {}",
+				stream::CellIndex(a_pos.x), stream::CellIndex(a_pos.y), here ? static_cast<int>(here->cellState.get()) : -1,
+				c ? c->cellX : 0, c ? c->cellY : 0, tes ? tes->currentGridX : 0, tes ? tes->currentGridY : 0,
+				HavokWorldAt(a_pos) ? "yes" : "NO", found ? std::format("{:.0f} below", a_pos.z - ground.z) : "NOT FOUND");
 		}
 
 		void Tick(double a_dt)
@@ -746,11 +1048,8 @@ namespace sf::drone
 				}
 			}
 
-			// Radio calibration wizard: the fairy holds still until it's done.
+			// Radio calibration wizard: the drone holds still until it's done.
 			if (g.calibrating) {
-				if (auto body = g.body.get())
-					if (auto root = body->Get3D())
-						root->GetFlags().set(RE::NiAVObject::Flag::kHidden);
 				const bool done = in.connected && RunCalibration(in, a_dt);
 				overlay::Gauge cg{};
 				cg.visible = true;
@@ -788,35 +1087,42 @@ namespace sf::drone
 				g.logTimer = 0;
 				SKSE::log::info("Flying {:.0f}s thr {:.2f} roll {:+.2f} pitch {:+.2f} yaw {:+.2f}", g.flightTime,
 					sticks.throttle, sticks.roll, sticks.pitch, sticks.yaw);
+				LogWorld(ToGame(fm.state.pos));
 			}
 
 			if (abort) {
-				Notify("The fairy fades away");
+				Notify("Flight ended");
 				EndFlight(EndAction::kFade);
 				return;
 			}
 
-			// --- physics --- (the fairy hovers in place, spectrally, until first armed)
+			// --- physics ---
 			const RE::NiPoint3 before = ToGame(fm.state.pos);
 			if (g.armedOnce) {
-				fm.Step(sticks, a_dt);
+				fm.Step(sticks, a_dt);  // never gated on loading: the pilot's line is sacred
 				g.flightTime += a_dt;
 			}
 			const RE::NiPoint3 after = ToGame(fm.state.pos);
 			RE::NiPoint3 velDir = after - before;
-			if (g.kind == Kind::kLightning)
-				CarryPlayer(after);
+			CarryPlayer(after, a_dt);
 
-			g.fireCooldown -= a_dt;
-			if (g.kind == Kind::kIce && fire && g.armedOnce && g.fireCooldown <= 0.0) {
-				FireIce();
-				g.fireCooldown = 1.0 / std::max(0.5, cfg.fireRate);
+			g.groundTimer += a_dt;
+			if (g.groundTimer > 0.25) {
+				g.groundTimer = 0;
+				RE::NiPoint3 ground{};
+				if (WorldReady(after) && FindGround(after, ground))
+					g.ground = ground;
 			}
-
-			if (detonate) {
+			// One trigger switch: land (Teleport), detonate (Kamikaze) or fire (Blaster). A switch left on
+			// from the last flight must not set off a Kamikaze on top of the caster.
+			g.triggerReady = g.triggerReady || !detonate;
+			const bool trigger = detonate && g.triggerReady;
+			g.fireCooldown -= a_dt;
+			if (g.kind == Kind::kBlaster) {
+				UpdateBlaster(trigger || fire);
+			} else if (trigger) {
 				const auto fwd = fm.state.q.Rotate({ 0, 1, 0 });
-				if (g.kind != Kind::kIce)  // ice fairy has no detonate action
-					Strike(after, velDir.Length() > 0.5f ? velDir : ToGame(fwd));
+				Strike(after, velDir.Length() > 0.5f ? velDir : ToGame(fwd));
 				return;
 			}
 
@@ -838,53 +1144,26 @@ namespace sf::drone
 			}
 
 			if (cfg.maxFlightSeconds > 0 && g.flightTime > cfg.maxFlightSeconds) {
-				Notify("Your magicka can no longer hold the fairy");
+				Notify("Out of flight time");
 				EndFlight(EndAction::kFade);
 				return;
 			}
-			if (cfg.maxRangeMeters > 0 && (fm.state.pos - g.originM).Length() > cfg.maxRangeMeters) {
-				Notify("The fairy drifted beyond your reach");
-				EndFlight(EndAction::kFade);
+			const double distance = (fm.state.pos - g.originM).Length();
+			const double range = g.kind == Kind::kTeleport ? cfg.maxRangeMeters : cfg.weaponRangeMeters;
+			if (range > 0 && distance > range) {
+				if (g.kind == Kind::kKamikaze) {
+					Strike(after, velDir);
+				} else {
+					Notify("Out of range");
+					EndFlight(EndAction::kFade);
+				}
 				return;
-			}
-
-			// Keep the physical fairy on the camera, facing where it flies; check if it was killed.
-			float healthFrac = -1.0f;
-			if (auto body = g.body.get()) {
-				const Vec3 f = fm.CameraOrientation().Rotate({ 0, 1, 0 });
-				RE::NiPoint3 at = ToGame(fm.state.pos);
-				at.z -= static_cast<float>(60.0 * cfg.fairyScale);  // actor origin is at its feet
-				body->SetPosition(at, true);  // keep its collision capsule with it so hits land
-				body->data.angle = { static_cast<float>(std::asin(std::clamp(-f.z, -1.0, 1.0))), 0.0f,
-					static_cast<float>(std::atan2(f.x, f.y)) };
-				// You fly from inside it, so you never see it; everyone else still detects and targets it.
-				if (auto root = body->Get3D())
-					root->GetFlags().set(RE::NiAVObject::Flag::kHidden);
-
-				auto* av = body->AsActorValueOwner();
-				if (cfg.fairyInvincible || g.flightTime < cfg.fairyGraceSeconds) {
-					// Protected while it gets clear of the caster: undo any damage taken so far.
-					const float missing = g.bodyMaxHealth - av->GetActorValue(RE::ActorValue::kHealth);
-					if (missing > 0.0f)
-						av->RestoreActorValue(RE::ActorValue::kHealth, missing);
-				}
-				const float hp = av->GetActorValue(RE::ActorValue::kHealth);
-				healthFrac = std::clamp(hp / g.bodyMaxHealth, 0.0f, 1.0f);
-				if (!cfg.fairyInvincible && g.flightTime >= cfg.fairyGraceSeconds && (body->IsDead() || hp <= 0.0f)) {
-					if (g.kind == Kind::kFire) {
-						Notify("The fire fairy bursts as it dies!");
-						Strike(after, velDir);
-					} else {
-						Notify("The fairy was destroyed");
-						EndFlight(EndAction::kFade);
-					}
-					return;
-				}
 			}
 
 			overlay::Gauge gauge{};
 			gauge.visible = true;
-			gauge.health = cfg.fairyInvincible ? -1.0f : healthFrac;
+			gauge.distance = static_cast<float>(distance);
+			gauge.range = static_cast<float>(range);
 			gauge.showTimer = cfg.maxFlightSeconds > 0;
 			gauge.showSticks = cfg.showSticks;
 			gauge.roll = static_cast<float>(sticks.roll);
@@ -894,11 +1173,25 @@ namespace sf::drone
 			gauge.secondsLeft = static_cast<float>(cfg.maxFlightSeconds - g.flightTime);
 			gauge.fraction = static_cast<float>(1.0 - g.flightTime / std::max(1.0, cfg.maxFlightSeconds));
 			gauge.armed = true;
-			gauge.firing = g.kind == Kind::kIce && fire && g.armedOnce;
+			gauge.firing = g.kind == Kind::kBlaster && (trigger || fire);
+			if (g.kind == Kind::kBlaster && g.shot)
+				gauge.weapon = g.shot->GetName();
 			gauge.kind = static_cast<int>(g.kind);
 			overlay::SetGauge(gauge);
 
 			UpdateCameraPose();
+		}
+
+		const char* KindName(Kind a_kind)
+		{
+			switch (a_kind) {
+			case Kind::kKamikaze:
+				return "FPV Kamikaze";
+			case Kind::kBlaster:
+				return "FPV Blaster";
+			default:
+				return "FPV Teleport";
+			}
 		}
 
 		void Launch(Kind a_kind)
@@ -910,14 +1203,14 @@ namespace sf::drone
 			if (!player || !cam)
 				return;
 			if (InFreeCamera(cam)) {
-				Notify("Leave free camera (tfc) before summoning the fairy");
+				Notify("Leave free camera (tfc) before casting");
 				return;
 			}
 
 			const auto& cfg = GetConfig();
 			g.kind = a_kind;
 
-			// Find the radio first: no radio, no fairy (never fly on the Deck's own sticks by accident).
+			// Find the radio first: no radio, no flight (never fly on the Deck's own sticks by accident).
 			input::Reset();
 			input::RawState probe{};
 			const input::Selector sel{ cfg.joystickName, cfg.joystickIndex, cfg.allowGamepadFallback };
@@ -950,35 +1243,31 @@ namespace sf::drone
 			UpdateCameraPose();
 
 			g.fireCooldown = 0;
-			g.body = {};
-			if (cfg.physicalFairy && a_kind != Kind::kLightning) {  // Lightning: the player is the body
-				auto bodyBase = ParseForm(cfg.fairyBody);
-				auto npc = bodyBase ? bodyBase->As<RE::TESNPC>() : nullptr;
-				RE::NiPointer<RE::TESObjectREFR> ref;
-				if (npc)
-					ref = player->PlaceObjectAtMe(npc, false);
-				RE::Actor* actor = ref ? ref->As<RE::Actor>() : nullptr;
-				if (actor) {
-					ref->SetPosition(start);
-					ref->SetScale(static_cast<float>(cfg.fairyScale));
-					actor->EnableAI(false);  // we fly it; others still see, chase and attack it
-					if (auto faction = RE::TESForm::LookupByID<RE::TESFaction>(kPlayerFaction))
-						actor->AddToFaction(faction, 0);
-					// Invincible: a huge health pool, topped up every frame, so nothing can bring it down.
-					const double maxHp = cfg.fairyInvincible ? 100000.0 : cfg.fairyHealth;
-					actor->AsActorValueOwner()->SetBaseActorValue(RE::ActorValue::kHealth, static_cast<float>(maxHp));
-					g.bodyMaxHealth = static_cast<float>(std::max(1.0, maxHp));
-					g.body = actor->GetHandle();
-					SKSE::log::info("Physical fairy spawned ({:08X})", actor->GetFormID());
-				} else {
-					SKSE::log::warn("Could not spawn the fairy body '{}'", cfg.fairyBody);
-				}
-			}
-			if (auto markerBase = RE::TESForm::LookupByID<RE::TESBoundObject>(kXMarker)) {
-				if (auto shooter = player->PlaceObjectAtMe(markerBase, false))
-					g.shooter = shooter->GetHandle();
-			}
+			g.triggerReady = false;
+			g.burst = false;
+			g.home = player->GetPosition();
+			g.shot = a_kind == Kind::kBlaster ? PickShot(player) : nullptr;
+			g.shotStreams = g.shot && g.shot->GetCastingType() == RE::MagicSystem::CastingType::kConcentration;
 
+			g.world = player->GetWorldspace();
+			g.ground = player->GetPosition();
+			g.groundTimer = 0;
+			g.lead = {};
+			g.sinceMove = 1e9;
+			g.fallGuard = 0;
+			g.flown = false;
+			g.lastCamera = clock::now();
+			// The caster is standing in a loaded cell. If the game's data doesn't say so, we're reading it
+			// wrong for this version, so carry the player without checking.
+			g.guard = CellReady(player->GetPosition());
+			if (auto tes = RE::TES::GetSingleton(); tes && !tes->interiorCell) {
+				const auto at = player->GetPosition();
+				g.trustGrid = std::abs(tes->currentGridX - stream::CellIndex(at.x)) <= 1 &&
+				              std::abs(tes->currentGridY - stream::CellIndex(at.y)) <= 1;
+			} else {
+				g.trustGrid = false;
+			}
+			SKSE::log::info("World streaming: cell checks {}, grid {}", g.guard ? "on" : "OFF", g.trustGrid ? "trusted" : "not used");
 			g.phase = Phase::kFlying;
 			SKSE::log::info("Entering drone camera");
 			if (!EnterFreeCamera(cam)) {
@@ -987,19 +1276,55 @@ namespace sf::drone
 				return;
 			}
 
-			Notify(std::format("SlowBlinkFPV summoned ({})", probe.deviceName));
+			Notify(std::format("{} ({})", KindName(a_kind), probe.deviceName));
 		}
 
-		// After the game has positioned the camera for the frame, put it where the fairy is.
+		// Advances the flight by one frame. False while the game is paused.
+		bool Fly()
+		{
+			const auto now = clock::now();
+			double dt = std::chrono::duration<double>(now - g.lastTick).count();
+			g.lastTick = now;
+			if (dt > 0.1)
+				dt = 1.0 / 60.0;  // coming back from a pause/menu: don't jump
+			if (auto ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused())
+				return false;
+			g.flown = true;
+			Tick(dt);
+			return true;
+		}
+
+		// After the game has positioned the camera for the frame, put it where the drone is.
 		// (On 1.7 the free-camera state's GetRotation/GetTranslation aren't consulted, so this is
 		// what actually moves the view.)
 		struct PlayerCameraHook
 		{
 			static void Update(RE::PlayerCamera* a_this)
 			{
+				g.flown = false;
 				_Update(a_this);
-				if (g.phase != Phase::kFlying)
+				// The flight normally advances in the free camera's update. If a handover has knocked us
+				// out of that camera, fly this frame from here so nothing freezes or skips.
+				if (g.phase == Phase::kFlying && !g.flown && !InFreeCamera(a_this) && !IsLoadingScreen())
+					Fly();
+				const auto now = clock::now();
+				const double dt = std::min(std::chrono::duration<double>(now - g.lastCamera).count(), 0.1);
+				g.lastCamera = now;
+				if (!g_spent.empty() && !g.cleanQueued && now - g_spent.front().at > std::chrono::seconds(10)) {
+					g.cleanQueued = true;
+					SKSE::GetTaskInterface()->AddTask([]() {
+						g.cleanQueued = false;
+						CleanMuzzles();
+					});
+				}
+				if (g.phase == Phase::kIdle) {
+					if (g.fallGuard > 0) {
+						g.fallGuard -= dt;
+						ClearFall();
+					}
 					return;
+				}
+				QueueUpkeep(a_this, dt);
 				auto root = a_this->cameraRoot;
 				if (!root)
 					return;
@@ -1007,6 +1332,27 @@ namespace sf::drone
 				root->local.rotate = g.camRot;
 				RE::NiUpdateData ud{};
 				root->Update(ud);
+			}
+
+			// Landing steps, and getting back into the free camera after a handover resets it.
+			static void QueueUpkeep(RE::PlayerCamera* a_cam, double a_dt)
+			{
+				if (g.phase == Phase::kEnding && !g.landingQueued) {
+					g.landingQueued = true;
+					SKSE::GetTaskInterface()->AddTask([a_dt]() {
+						g.landingQueued = false;
+						UpdateLanding(a_dt);
+					});
+				} else if (g.phase == Phase::kFlying && !InFreeCamera(a_cam) && !g.cameraQueued && !IsLoadingScreen()) {
+					g.cameraQueued = true;
+					SKSE::GetTaskInterface()->AddTask([]() {
+						g.cameraQueued = false;
+						auto cam = RE::PlayerCamera::GetSingleton();
+						if (g.phase != Phase::kFlying || !cam || InFreeCamera(cam))
+							return;
+						EnterFreeCamera(cam, false);
+					});
+				}
 			}
 
 			static inline REL::Relocation<decltype(Update)> _Update;
@@ -1029,20 +1375,13 @@ namespace sf::drone
 				if (g.phase == Phase::kEnding)
 					return;
 
-				const auto now = clock::now();
-				double dt = std::chrono::duration<double>(now - g.lastTick).count();
-				g.lastTick = now;
-				if (dt > 0.1)
-					dt = 1.0 / 60.0;  // coming back from a pause/menu: don't jump
-
-				if (auto ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused())
+				if (!Fly())
 					return;
-				Tick(dt);
 				if (g.phase != Phase::kFlying)
 					return;
 
 				// The game builds the free-camera view from the state's own position and pitch/yaw
-				// fields, so write the fairy's pose into them, let the original update apply them,
+				// fields, so write the drone's pose into them, let the original update apply them,
 				// and write them again in case it nudged them (e.g. from Deck stick drift).
 				Apply(a_this);
 				_Update(a_this, a_next);
@@ -1105,11 +1444,34 @@ namespace sf::drone
 	}
 
 	void SetPayload(RE::SpellItem* a_spell) { g_payload = a_spell; }
+	void SetOwnSpells(std::vector<RE::SpellItem*> a_spells) { g_ownSpells = std::move(a_spells); }
 	void SetIceSpell(RE::SpellItem* a_spell) { g_ice = a_spell; }
 
 	void RequestLaunch(Kind a_kind)
 	{
 		SKSE::GetTaskInterface()->AddTask([a_kind]() { Launch(a_kind); });
+	}
+
+	void OnLoadStart()
+	{
+		g_spent.clear();
+		if (g.phase == Phase::kIdle)
+			return;
+		SKSE::log::info("Flight dropped: a save is loading");
+		overlay::SetGauge({});
+		SetPlayerHidden(false);
+		g.muzzle = {};
+		g.burst = false;
+		g.world = nullptr;
+		g.fallGuard = 0;
+		g.phase = Phase::kIdle;
+		g.droppedByLoad = true;
+	}
+
+	void OnLoadEnd()
+	{
+		if (std::exchange(g.droppedByLoad, false))
+			ExitFreeCamera(RE::PlayerCamera::GetSingleton());
 	}
 
 	bool IsActive() { return g.phase != Phase::kIdle; }

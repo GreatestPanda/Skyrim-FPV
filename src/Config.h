@@ -56,19 +56,11 @@ namespace sf
 		double collisionGraceSeconds{ 0.35 };
 		double launchHeightMeters{ 2.2 };
 		double launchForwardMeters{ 1.0 };
-		std::string payloadSpell{ "Skyrim.esm|0x01C789" };  // vanilla Fireball
-		double explosionDamage{ 500.0 };                     // 10x Fire Rune (50)
+		double weaponRangeMeters{ 300.0 };                   // Kamikaze and Blaster
+		std::string payloadSpell{ "Skyrim.esm|0x07A82B" };  // vanilla Fire Storm
 		std::string iceSpell{ "Skyrim.esm|0x02B96C" };       // vanilla Ice Spike
-		double fireRate{ 4.0 };                              // ice spikes per second
+		double fireRate{ 4.0 };                              // Blaster shots per second
 
-		// Physical fairy: a tiny spectral atronach that rides with the camera so the world can see,
-		// chase and attack it.
-		bool physicalFairy{ true };
-		double fairyHealth{ 30.0 };                          // fragile
-		double fairyScale{ 0.25 };
-		double fairyGraceSeconds{ 5.0 };                     // can't be hurt right after summoning
-		bool fairyInvincible{ true };                        // only contact ends a flight
-		std::string fairyBody{ "Skyrim.esm|0x023AA6" };      // summoned Flame Atronach
 		bool giveSpellOnLoad{ true };   // testing: spell given directly (SlowBlink disabled)
 
 		// --- SlowBlink encounter ---

@@ -14,8 +14,10 @@ namespace sf::overlay
 		float secondsLeft{ 0.0f };
 		bool armed{ false };
 		bool firing{ false };
-		int kind{ 0 };               // 0 fire, 1 ice, 2 lightning (title + colour)
-		float health{ -1.0f };       // fairy health 0..1, or < 0 to hide the health bar
+		int kind{ 0 };               // 0 Teleport, 1 Kamikaze, 2 Blaster (title + colour)
+		float distance{ 0 };         // metres from where it was cast
+		float range{ 0 };            // its limit, or 0 for none (hides the distance meter)
+		std::string weapon;          // Blaster: the spell the trigger fires
 		bool showTimer{ true };      // false = unlimited flight: no time bar
 
 		// Live stick positions for the on-screen gimbals (for people watching).

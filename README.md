@@ -1,19 +1,25 @@
 # Skyrim-FPV — SlowBlinkFPV
 
-Fly yourself through Skyrim like an FPV drone, with a real **ExpressLRS / EdgeTX radio** (USB or Bluetooth)
-and Uncrashed-style acro physics. Cast **SlowBlinkFPV** and you *become* the spirit: your character flies
-with it, the world loads around you, and wherever it strikes, there you stand.
-Works on **Steam Deck** and **Windows**.
+Fly through Skyrim like an FPV drone, with a real **ExpressLRS / EdgeTX radio** (USB or Bluetooth) and
+Uncrashed-style acro physics. Works on **Steam Deck** and **Windows**.
 
-- **One spell: SlowBlinkFPV.** Conjuration, **free to cast**, **unlimited** flight time and range.
-- **You travel with it.** Your hidden character is carried along, so the world streams in as you fly.
-  You land where it hits something, or right away on your land switch. No fall damage, and you can't be
-  hurt while flying.
+Three Conjuration spells, all **free to cast**:
+
+| Spell | Range | Your trigger switch | On impact |
+|---|---|---|---|
+| **FPV Teleport** | Unlimited | Land on the ground below you | You stand where it struck |
+| **FPV Kamikaze** | 300 m | Detonate: **Fire Storm** | Fire Storm. Also goes off if it leaves its range |
+| **FPV Blaster** | 300 m | Fire the spell in your **other hand** (hold to keep firing) | The flight ends, no explosion |
+
+- **You travel with the drone**, hidden and unhurt, so the world loads as you fly. After Kamikaze and
+  Blaster you're back where you cast from.
+- **Blaster ammo:** any aimed spell works. Anything that can't be shot from a drone (bound weapons,
+  summons, wards, cloaks, runes, healing yourself, or no spell at all) is replaced by **Ice Spike**.
 - **Acro flight model:** Betaflight rates (copy yours from Betaflight or Uncrashed), thrust, drag,
   motor lag and camera uptilt.
-- **Contact only:** it lands you when it touches terrain, buildings, rocks, trees, props, water or a
+- **Contact only:** a flight ends when it touches terrain, buildings, rocks, trees, props, water or a
   creature. It flies straight through invisible walls, trigger zones and collision boxes.
-- **HUD in Skyrim's style:** *SLOWBLINKFPV* under the compass, live **stick gimbals** so people watching
+- **HUD in Skyrim's style:** the spell's name and a **distance meter** under the compass, live **stick gimbals** so people watching
   can see your inputs, and a small *SlowBlinkFPV* tag.
 - **Calibration wizard:** maps any radio on your first cast, with no config editing.
 
@@ -112,10 +118,10 @@ choose **BLE Joystick** (the module doesn't transmit to receivers in this mode),
 
 ## First flight: calibration
 
-1. Open **Magic → Conjuration** and equip **SlowBlinkFPV** (it's added when a save loads).
+1. Open **Magic → Conjuration** and equip an FPV spell (they're added when a save loads).
 2. Cast it. **The first time, a calibration wizard runs** while you hold still. Follow the prompts:
    throttle down, throttle up, left stick right, right stick forward, right stick right, then flip the
-   switch you want for **land here now** (or wait about 7 s to skip).
+   switch you want as your **trigger** (or wait about 7 s to skip).
 3. "Radio calibrated. Fly!" means you're flying immediately, so have some throttle ready.
 
 The calibration is saved to `SkyrimFPV_Calibration.ini`, which updates never overwrite.
@@ -128,7 +134,7 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 | Left stick ←→ | Yaw |
 | Right stick ↑↓ | Pitch |
 | Right stick ←→ | Roll |
-| Land switch | Land right where you are, now |
+| Trigger switch | Teleport: land below you. Kamikaze: detonate. Blaster: fire |
 
 ---
 
@@ -143,7 +149,9 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 | `[Rates]` | `RollRcRate` … `YawExpo` | 1.0 / 0.70 / 0.0 | Betaflight rates |
 | `[Quad]` | `MaxThrustN`, `MassKg`, `Drag*`, `CameraUptiltDeg` | 5" freestyle | Flight feel |
 | `[Spell]` | `MaxFlightSeconds` | 0 | 0 = unlimited |
-| `[Spell]` | `GiveSpellOnLoad` | 1 | Add SlowBlinkFPV when a save loads |
+| `[Spell]` | `WeaponRangeMeters` | 300 | Range of Kamikaze and Blaster |
+| `[Spell]` | `BlasterFireRate` | 4 | Shots per second |
+| `[Spell]` | `GiveSpellOnLoad` | 1 | Add the FPV spells when a save loads |
 | `[Camera]` | `ShowSticks` | 1 | Stick gimbals on screen |
 
 ---
@@ -160,12 +168,14 @@ To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
 | "No radio found" when casting | Connect the radio first (USB Joystick mode or BLE paired), then cast again |
 | Sticks wrong or reversed | Set `Calibrate = 1` and redo the wizard |
 | Landed for no visible reason | Run `grep Impact` on the log: each impact logs what it hit |
+| Flying through things | Look at the `World:` lines in the log (one every 5 s): they show whether the cells, physics and ground around you are loaded |
 | View mirrored | `[Camera] InvertCameraQuat = 1` |
 
 ## Known limitations
 - The view follows pitch and yaw, but **not roll** yet.
-- Flying very fast can outrun the world loading on slower hardware. The terrain heightmap still
-  catches the ground.
+- Skyrim only has collision in the area it has loaded. The mod loads ahead of you and never slows or stops
+  your flight, so if your drive or CPU can't keep up you may briefly pass through things.
+- Walled cities such as Whiterun are their own small worlds. Launch outside the gates for long flights.
 
 ---
 
@@ -178,6 +188,7 @@ the **latest** release. Cached builds take a few minutes; the very first build t
 
 ```
 src/FlightModel.*   acro physics (pure C++, unit tested: tests/flight_test.cpp)
+src/WorldStream.h   loads the world ahead of the drone (pure C++, same tests)
 src/Input.*         DirectInput radio input
 src/Drone.*         camera takeover, carrying the player, impacts, calibration wizard
 src/Overlay.*       Dear ImGui HUD: title, stick gimbals, prompts

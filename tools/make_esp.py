@@ -2,12 +2,11 @@
 """
 Builds SkyrimFPV.esp (ESL-flagged) without the Creation Kit.
 
-Records:
-  GLOB 01000803  SkyrimFPVSlowBlinkPlaced - set to 1 once SlowBlink's camp exists
-  NPC_ 01000802  SkyrimFPVSlowBlink - "SlowBlink", Khajiit wizard (looks/voice from Ma'dran)
-  MGEF 01000800  SkyrimFPVEffect  - script-archetype effect (no script; the SKSE plugin
-                                        listens for the spell-cast event instead)
-  SPEL 01000801  SkyrimFPVSpell   - "Skyrim FPV", Conjuration, fire-and-forget, self
+Records (MGEF + SPEL per spell; the effects do nothing themselves, the SKSE plugin listens for the cast):
+  01000800 / 01000801  FPV Teleport   (original IDs, so existing saves keep the spell)
+  01000804 / 01000805  FPV Kamikaze
+  01000806 / 01000807  FPV Blaster
+  01000802 and 01000803 were used by earlier builds; don't reuse them.
 
 Layouts follow the UESP Skyrim mod file format pages (form version 44 / SSE).
 Usage:  python3 make_esp.py [output_path]
@@ -25,15 +24,18 @@ KHAJIIT_RACE = 0x00013745
 TEMPLATE_NPC = 0x0001B1D1  # Ma'dran: male Khajiit with FaceGen, used for looks + voice only
 ETYP_EITHER_HAND = 0x00013F44  # Skyrim.esm EitherHand equip slot
 
-# (key, mgef id, spel id, name, description). Fire keeps the original IDs so old saves keep it.
-FAIRIES = [
-    ("SlowBlinkFPV", 0x01000800, 0x01000801, "SlowBlinkFPV",
+# (key, mgef id, spel id, name, description)
+SPELLS = [
+    ("SlowBlinkFPV", 0x01000800, 0x01000801, "FPV Teleport",
      "Bind a storm spirit and fly it with a far-speaker's rod. You travel with it, and wherever it "
      "strikes, there you stand."),
+    ("Kamikaze", 0x01000804, 0x01000805, "FPV Kamikaze",
+     "Fly a doomed spirit up to 300 meters. It erupts in a Fire Storm on impact, on your trigger, or "
+     "when it leaves its range."),
+    ("Blaster", 0x01000806, 0x01000807, "FPV Blaster",
+     "Fly an armed spirit up to 300 meters. Your trigger fires the spell in your other hand, or Ice "
+     "Spike if that spell is no use in flight."),
 ]
-SPELL_NAME = "Skyrim FPV"
-SPELL_DESC = ("Bind a spirit of the air to your will and fly it with a far-speaker's rod. "
-              "It bursts into flame on whatever it strikes.")
 MAGICKA_COST = 0
 
 
@@ -182,11 +184,10 @@ def tes4(num_records: int, next_id: int) -> bytes:
 
 def build() -> bytes:
     # Top-level groups must follow Bethesda's order: GLOB, ..., MGEF, ..., SPEL, ..., NPC_
-    mgefs = b"".join(mgef(m, k, n, d) for k, m, s_, n, d in FAIRIES)
-    spels = b"".join(spel(s_, m, k, n, d) for k, m, s_, n, d in FAIRIES)
+    mgefs = b"".join(mgef(m, k, n, d) for k, m, s_, n, d in SPELLS)
+    spels = b"".join(spel(s_, m, k, n, d) for k, m, s_, n, d in SPELLS)
     groups = group("MGEF", mgefs) + group("SPEL", spels)
-    # records + groups: MGEF 1, SPEL 1 = 2 records, 2 groups
-    return tes4(num_records=4, next_id=0x802) + groups
+    return tes4(num_records=2 * len(SPELLS) + 2, next_id=0x808) + groups  # records + the 2 groups
 
 
 def dump(data: bytes) -> None:

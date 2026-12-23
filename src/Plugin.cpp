@@ -8,6 +8,8 @@
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace std::literals;
 
@@ -15,14 +17,16 @@ namespace
 {
 	constexpr auto kPluginFile = "SkyrimFPV.esp"sv;
 	// SPEL records from tools/make_esp.py
-	struct FairySpell
+	struct FpvSpell
 	{
 		RE::FormID localID;
 		sf::drone::Kind kind;
 		RE::SpellItem* spell{ nullptr };
 	};
-	FairySpell g_fairies[] = {
-		{ 0x801, sf::drone::Kind::kLightning },  // SlowBlinkFPV
+	FpvSpell g_spells[] = {
+		{ 0x801, sf::drone::Kind::kTeleport },  // FPV Teleport
+		{ 0x805, sf::drone::Kind::kKamikaze },  // FPV Kamikaze
+		{ 0x807, sf::drone::Kind::kBlaster },   // FPV Blaster
 	};
 	RE::SpellItem* g_spell{ nullptr };
 
@@ -66,7 +70,7 @@ namespace
 		{
 			if (!a_event || !a_event->object || a_event->object.get() != RE::PlayerCharacter::GetSingleton())
 				return RE::BSEventNotifyControl::kContinue;
-			for (const auto& f : g_fairies) {
+			for (const auto& f : g_spells) {
 				if (f.spell && a_event->spell == f.spell->GetFormID()) {
 					SKSE::log::info("{} cast by player", f.spell->GetName());
 					sf::drone::RequestLaunch(f.kind);
@@ -84,7 +88,7 @@ namespace
 		auto player = RE::PlayerCharacter::GetSingleton();
 		if (!player)
 			return;
-		for (const auto& f : g_fairies) {
+		for (const auto& f : g_spells) {
 			if (f.spell && !player->HasSpell(f.spell)) {
 				player->AddSpell(f.spell);
 				SKSE::log::info("Added {} to player", f.spell->GetName());
@@ -98,9 +102,9 @@ namespace
 		case SKSE::MessagingInterface::kDataLoaded:
 			{
 				auto dh = RE::TESDataHandler::GetSingleton();
-				for (auto& f : g_fairies)
+				for (auto& f : g_spells)
 					f.spell = dh ? dh->LookupForm<RE::SpellItem>(f.localID, kPluginFile) : nullptr;
-				g_spell = g_fairies[0].spell;
+				g_spell = g_spells[0].spell;
 				if (!g_spell) {
 					SKSE::log::error("{} not loaded or spell missing - is the plugin enabled?", kPluginFile);
 					return;
@@ -109,12 +113,20 @@ namespace
 				const auto& payload = sf::GetConfig().payloadSpell;
 				auto payloadSpell = ParseSpell(payload);
 				if (!payloadSpell)
-					SKSE::log::error("PayloadSpell '{}' not found - impacts will not explode", payload);
+					SKSE::log::error("KamikazeSpell '{}' not found - the Kamikaze will not explode", payload);
 				sf::drone::SetPayload(payloadSpell);
 				auto iceSpell = ParseSpell(sf::GetConfig().iceSpell);
 				if (!iceSpell)
-					SKSE::log::error("IceSpell '{}' not found - the fairy cannot shoot", sf::GetConfig().iceSpell);
+					SKSE::log::error("IceSpell '{}' not found - the Blaster has no fallback", sf::GetConfig().iceSpell);
 				sf::drone::SetIceSpell(iceSpell);
+				std::vector<RE::SpellItem*> own;
+				for (const auto& f : g_spells) {
+					if (f.spell)
+						own.push_back(f.spell);
+					else
+						SKSE::log::error("Spell {:X} missing from {}: is it the matching version?", f.localID, kPluginFile);
+				}
+				sf::drone::SetOwnSpells(std::move(own));
 
 				sf::drone::InstallHooks();
 				RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESSpellCastEvent>(SpellCastSink::Get());
@@ -123,10 +135,12 @@ namespace
 			}
 		case SKSE::MessagingInterface::kPreLoadGame:
 			SKSE::log::info("Save is loading...");
+			sf::drone::OnLoadStart();
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
 		case SKSE::MessagingInterface::kNewGame:
 			SKSE::log::info("Game loaded (type {}), giving spell if needed", a_msg->type);
+			sf::drone::OnLoadEnd();
 			GiveSpell();
 			SKSE::log::info("Load handling done");
 			break;

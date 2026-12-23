@@ -199,16 +199,10 @@ namespace sf
 		c.collisionGraceSeconds = ReadF(ini, "Spell", "CollisionGraceSeconds", c.collisionGraceSeconds);
 		c.launchHeightMeters = ReadF(ini, "Spell", "LaunchHeightMeters", c.launchHeightMeters);
 		c.launchForwardMeters = ReadF(ini, "Spell", "LaunchForwardMeters", c.launchForwardMeters);
-		c.payloadSpell = ReadStr(ini, "Spell", "PayloadSpell", c.payloadSpell);
-		c.explosionDamage = ReadF(ini, "Spell", "ExplosionDamage", c.explosionDamage);
-		c.iceSpell = ReadStr(ini, "Spell", "IceSpell", c.iceSpell);
-		c.fireRate = ReadF(ini, "Spell", "FireRate", c.fireRate);
-		c.physicalFairy = ReadB(ini, "Fairy", "Physical", c.physicalFairy);
-		c.fairyHealth = ReadF(ini, "Fairy", "Health", c.fairyHealth);
-		c.fairyScale = ReadF(ini, "Fairy", "Scale", c.fairyScale);
-		c.fairyGraceSeconds = ReadF(ini, "Fairy", "GraceSeconds", c.fairyGraceSeconds);
-		c.fairyInvincible = ReadB(ini, "Fairy", "Invincible", c.fairyInvincible);
-		c.fairyBody = ReadStr(ini, "Fairy", "Body", c.fairyBody);
+		c.payloadSpell = ReadStr(ini, "Spell", "KamikazeSpell", c.payloadSpell);
+		c.weaponRangeMeters = ReadF(ini, "Spell", "WeaponRangeMeters", c.weaponRangeMeters);
+		c.iceSpell = ReadStr(ini, "Spell", "BlasterFallbackSpell", c.iceSpell);
+		c.fireRate = ReadF(ini, "Spell", "BlasterFireRate", c.fireRate);
 		c.giveSpellOnLoad = ReadB(ini, "Spell", "GiveSpellOnLoad", c.giveSpellOnLoad);
 
 		c.slowBlinkEnabled = ReadB(ini, "SlowBlink", "Enabled", c.slowBlinkEnabled);

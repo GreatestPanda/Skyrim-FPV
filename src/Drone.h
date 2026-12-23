@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 namespace RE
 {
 	class SpellItem;
@@ -9,18 +11,23 @@ namespace sf::drone
 {
 	enum class Kind
 	{
-		kFire,       // kamikaze: explodes on impact
-		kIce,        // shoots ice spikes, fades on impact
-		kLightning,  // teleports the caster to the impact point
+		kTeleport,  // you travel with it and stand where it strikes
+		kKamikaze,  // Fire Storm on impact, trigger or leaving its range; you return to where you cast
+		kBlaster,   // the trigger fires your other hand's spell; you return to where you cast
 	};
 
 	// Hooks the free-camera state so the drone can drive the camera (with full roll).
 	void InstallHooks();
-	// Spell that is cast at the impact point (default: vanilla Fireball).
+	// Spell the Kamikaze sets off (default: vanilla Fire Storm).
 	void SetPayload(RE::SpellItem* a_spell);
-	// Spell the fairy fires while the fire switch is on (default: vanilla Ice Spike).
+	// The FPV spells themselves, so the Blaster can tell which hand holds the other spell.
+	void SetOwnSpells(std::vector<RE::SpellItem*> a_spells);
+	// What the Blaster fires when the other hand holds nothing usable (default: vanilla Ice Spike).
 	void SetIceSpell(RE::SpellItem* a_spell);
 	// Queues a launch on the main thread (safe to call from event sinks).
 	void RequestLaunch(Kind a_kind);
+	// A save being loaded mid-flight ends the flight: nothing from the old game may be touched again.
+	void OnLoadStart();
+	void OnLoadEnd();
 	bool IsActive();
 }
