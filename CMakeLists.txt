@@ -29,9 +29,12 @@ add_commonlibsse_plugin(
 		src/FlightModel.cpp
 		src/Hooks.cpp
 		src/Input.cpp
+		src/Menu.cpp
 		src/Overlay.cpp
 		src/Plugin.cpp
 		src/Portal.cpp
+		src/Settings.cpp
+		src/SettingsDraw.cpp
 		src/View.cpp
 		src/World.cpp
 )
@@ -41,6 +44,7 @@ target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 # These don't need CommonLib, and some use <Windows.h> directly, which doesn't mix with it
 set_source_files_properties(
 	src/Calibration.cpp src/Config.cpp src/CrashTrail.cpp src/FlightModel.cpp src/Input.cpp src/Overlay.cpp
+	src/Settings.cpp src/SettingsDraw.cpp
 	PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 find_package(imgui CONFIG REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE imgui::imgui d3d11 dxgi dinput8 dxguid xinput)

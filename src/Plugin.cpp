@@ -123,6 +123,7 @@ namespace
 
 	void OnDataLoaded()
 	{
+		sf::crash::Rearm();
 		auto data = RE::TESDataHandler::GetSingleton();
 		std::vector<RE::SpellItem*> own;
 		for (auto& f : g_spells) {
@@ -139,8 +140,7 @@ namespace
 		sf::blaster::SetOwnSpells(std::move(own));
 		sf::blaster::SetFallback(Find<RE::SpellItem>(cfg.blasterFallbackSpell, "the Blaster has nothing to fall back to"));
 		sf::drone::SetPayload(Find<RE::SpellItem>(cfg.kamikazeSpell, "the Kamikaze won't explode"));
-		if (cfg.landingEffect != "none")
-			sf::portal::SetEffect(Find<RE::TESObjectACTI>(cfg.landingEffect, "Teleport lands without its portal"));
+		sf::portal::SetEffect(Find<RE::TESObjectACTI>(cfg.landingEffect == "none" ? sf::Config{}.landingEffect : cfg.landingEffect, "Teleport lands without its portal"));
 
 		sf::hooks::Install();
 		if (auto window = RE::BSGraphics::Renderer::GetCurrentRenderWindow(); window && window->swapChain)

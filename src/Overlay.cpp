@@ -1,6 +1,9 @@
 #include "Overlay.h"
 
+#include "CrashTrail.h"
+#include "Draw.h"
 #include "HudFont.h"
+#include "SettingsDraw.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #	define WIN32_LEAN_AND_MEAN
@@ -16,6 +19,7 @@
 #include <imgui_impl_dx11.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +45,10 @@ namespace sf::overlay
 		Gauge g_gauge{};
 		std::chrono::steady_clock::time_point g_gaugeSet{};
 		std::chrono::steady_clock::time_point g_titleSet{};
+		settings::View g_settings{};
+		std::chrono::steady_clock::time_point g_settingsSet{};
+		float g_settingsShown{ 0.0f };
+		std::atomic<float> g_width{ 0.0f }, g_height{ 0.0f };
 		float g_titleTime{ 0.0f };  // s since the title screen came up
 		float g_titleShown{ 0.0f };  // how solid the logo is right now
 
@@ -55,65 +63,9 @@ namespace sf::overlay
 			{ "FPV KAMIKAZE", IM_COL32(255, 140, 50, 235), IM_COL32(255, 220, 150, 255) },
 			{ "FPV BLASTER", IM_COL32(140, 210, 255, 235), IM_COL32(215, 245, 255, 255) },
 		};
-		constexpr ImU32 kBack = IM_COL32(0, 0, 0, 150);
-		constexpr ImU32 kFrame = IM_COL32(210, 210, 200, 190);
-		constexpr ImU32 kText = IM_COL32(235, 235, 225, 235);
-		constexpr ImU32 kShadow = IM_COL32(0, 0, 0, 200);
-
-		ImU32 Faded(ImU32 a_colour, float a_by)
-		{
-			const auto alpha = static_cast<ImU32>(static_cast<float>(a_colour >> IM_COL32_A_SHIFT) * std::clamp(a_by, 0.0f, 1.0f));
-			return (a_colour & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
-		}
-
 		// Skyrim lays its own display out for 1280x720 and scales it to fit, 70 units in from the sides.
 		float GameScale(float W, float H) { return std::min(W / 1280.0f, H / 720.0f); }
 		constexpr float kGameMargin = 70.0f;
-
-		// Skyrim-style bar: a long hexagon with pointed ends.
-		void BarShape(ImDrawList* dl, float cx, float cy, float halfW, float h, ImU32 col, bool filled, float thickness = 1.0f)
-		{
-			const float t = h * 0.5f;  // tip length
-			ImVec2 pts[6] = {
-				{ cx - halfW, cy }, { cx - halfW + t, cy - h * 0.5f }, { cx + halfW - t, cy - h * 0.5f },
-				{ cx + halfW, cy }, { cx + halfW - t, cy + h * 0.5f }, { cx - halfW + t, cy + h * 0.5f }
-			};
-			if (filled)
-				dl->AddConvexPolyFilled(pts, 6, col);
-			else
-				dl->AddPolyline(pts, 6, col, ImDrawFlags_Closed, thickness);
-		}
-
-		void ShadowedText(ImDrawList* dl, ImFont* font, float size, ImVec2 p, ImU32 col, const char* text, const char* end = nullptr)
-		{
-			dl->AddText(font, size, { p.x + 1.5f, p.y + 1.5f }, kShadow, text, end);
-			dl->AddText(font, size, p, col, text, end);
-		}
-
-		void CenteredText(ImDrawList* dl, ImFont* font, float size, float cx, float y, ImU32 col, const char* text)
-		{
-			const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-			ShadowedText(dl, font, size, { std::floor(cx - sz.x * 0.5f), std::floor(y) }, col, text);
-		}
-
-		// Up to a_right.
-		void RightText(ImDrawList* dl, ImFont* font, float size, float right, float y, ImU32 col, const char* text)
-		{
-			ShadowedText(dl, font, size, { std::floor(right - font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x), std::floor(y) }, col, text);
-		}
-
-		// Up to a_right as well: capitals with some air between them, like Skyrim's own titles.
-		void RightTitle(ImDrawList* dl, ImFont* font, float size, float right, float y, ImU32 col, const char* text)
-		{
-			const float gap = size * 0.12f;
-			float x = right + gap;
-			for (const char* c = text; *c; ++c)
-				x -= font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
-			for (const char* c = text; *c; ++c) {
-				ShadowedText(dl, font, size, { x, std::floor(y) }, col, c, c + 1);
-				x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
-			}
-		}
 
 		// The font has Western European letters. A spell's name in another alphabet would come out as boxes.
 		bool CanShow(const std::string& a_text)
@@ -174,22 +126,6 @@ namespace sf::overlay
 				RightText(dl, font, smallSize, right, y + barH * 0.5f + 5.0f * scale, g.firing ? st.fillHi : kFrame, g.weapon.c_str());
 		}
 
-		// One stick gimbal: a square with centre cross-hairs and a dot where the stick is.
-		void Gimbal(ImDrawList* dl, float cx, float cy, float half, float x, float y, ImU32 dot, float scale)
-		{
-			const ImVec2 a{ cx - half, cy - half }, b{ cx + half, cy + half };
-			dl->AddRectFilled(a, b, kBack, 3.0f * scale);
-			dl->AddRect(a, b, kFrame, 3.0f * scale, 0, std::max(1.0f, 1.2f * scale));
-			const ImU32 faint = IM_COL32(210, 210, 200, 70);
-			dl->AddLine({ cx, cy - half + 3 }, { cx, cy + half - 3 }, faint, 1.0f);
-			dl->AddLine({ cx - half + 3, cy }, { cx + half - 3, cy }, faint, 1.0f);
-			const float px = cx + std::clamp(x, -1.0f, 1.0f) * (half - 5.0f * scale);
-			const float py = cy - std::clamp(y, -1.0f, 1.0f) * (half - 5.0f * scale);
-			dl->AddLine({ cx, cy }, { px, py }, IM_COL32(230, 230, 220, 120), std::max(1.0f, 1.5f * scale));
-			dl->AddCircleFilled({ px, py }, std::max(3.0f, 6.0f * scale), dot);
-			dl->AddCircle({ px, py }, std::max(3.0f, 6.0f * scale), IM_COL32(0, 0, 0, 180), 0, 1.0f);
-		}
-
 		// Mode 2 radio sticks: left = yaw / throttle, right = roll / pitch.
 		void DrawSticks(const Gauge& g, float W, float H)
 		{
@@ -215,7 +151,7 @@ namespace sf::overlay
 			ShadowedText(dl, font, size, { std::floor(24.0f * scale), std::floor(H - size - 20.0f * scale) }, IM_COL32(235, 235, 225, 200), "SlowBlinkFPV");
 		}
 
-		// Calibration prompt: large centred text with a thin hold-progress bar under it.
+		// Calibration prompt: large centered text with a thin hold-progress bar under it.
 		void DrawPrompt(const Gauge& g, float W, float H)
 		{
 			auto* dl = ImGui::GetForegroundDrawList();
@@ -335,7 +271,7 @@ namespace sf::overlay
 			DrawEye(dl, { at.x + logo::kEyeX * unit, at.y - logo::kEyeY * unit }, logo::kEyeRadius * unit, Lid(g_titleTime), solid);
 		}
 
-		void Draw(IDXGISwapChain* a_chain, const Gauge& g, float a_dt)
+		void Draw(IDXGISwapChain* a_chain, const Gauge& g, const settings::View& a_settings, float a_dt)
 		{
 			if (!g_imguiTried) {
 				g_imguiTried = true;  // once: if it can't start, fly without a gauge
@@ -371,6 +307,10 @@ namespace sf::overlay
 				}
 				if (g_titleShown > 0.0f)
 					DrawTitle(io.DisplaySize.x, io.DisplaySize.y, g_titleShown);
+				g_width = io.DisplaySize.x;
+				g_height = io.DisplaySize.y;
+				if (g_settingsShown > 0.0f)
+					DrawSettings(ImGui::GetForegroundDrawList(), a_settings, io.DisplaySize.x, io.DisplaySize.y, g_settingsShown);
 				ImGui::Render();
 
 				ID3D11RenderTargetView* oldRtv = nullptr;
@@ -390,23 +330,35 @@ namespace sf::overlay
 
 		HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_self, UINT a_sync, UINT a_flags)
 		{
-			constexpr float kFadeOut = 0.12f, kFadeIn = 0.3f, kTitleIn = 0.6f, kTitleOut = 0.2f;  // s
+			constexpr float kFadeOut = 0.12f, kFadeIn = 0.3f, kTitleIn = 0.6f, kTitleOut = 0.2f, kSettings = 0.12f;  // s
 			const auto now = std::chrono::steady_clock::now();
 			const float dt = std::clamp(std::chrono::duration<float>(now - std::exchange(g_lastFrame, now)).count(), 0.001f, 0.1f);
 			Gauge g;
-			bool title = false;
+			bool title = false, menu = false;
+			static settings::View view;  // kept, to fade out
 			{
 				std::lock_guard lk(g_lock);
 				if (now - g_gaugeSet < std::chrono::milliseconds(500))
 					g = g_gauge;
 				title = now - g_titleSet < std::chrono::milliseconds(300);
+				menu = now - g_settingsSet < std::chrono::milliseconds(250);
+				if (menu)
+					view = g_settings;
 			}
+			g_settingsShown = std::clamp(g_settingsShown + (menu ? dt : -dt) / kSettings, 0.0f, 1.0f);
 			g_veil = g.veil ? std::min(1.0f, g_veil + dt / kFadeOut) : std::max(0.0f, g_veil - dt / kFadeIn);
 			g_titleShown = title ? std::min(1.0f, g_titleShown + dt / kTitleIn) : std::max(0.0f, g_titleShown - dt / kTitleOut);
 			g_titleTime = g_titleShown > 0.0f ? g_titleTime + dt : 0.0f;
-			if ((g.visible || g_veil > 0.0f || g_titleShown > 0.0f) && g_device && !(a_flags & DXGI_PRESENT_TEST))
-				Draw(a_self, g, dt);
-			return g_origPresent(a_self, a_sync, a_flags);
+			if ((g.visible || g_veil > 0.0f || g_titleShown > 0.0f || g_settingsShown > 0.0f) && g_device && !(a_flags & DXGI_PRESENT_TEST))
+				Draw(a_self, g, view, dt);
+			const HRESULT shown = g_origPresent(a_self, a_sync, a_flags);
+			// The game doesn't survive this, and leaves no other trace of it.
+			if (static bool told = false; (shown == DXGI_ERROR_DEVICE_REMOVED || shown == DXGI_ERROR_DEVICE_RESET) && !std::exchange(told, true)) {
+				char text[96];
+				std::snprintf(text, sizeof(text), "The graphics device was lost (%08lX)", static_cast<unsigned long>(g_device ? g_device->GetDeviceRemovedReason() : shown));
+				crash::Note(text);
+			}
+			return shown;
 		}
 	}
 
@@ -437,4 +389,13 @@ namespace sf::overlay
 		std::lock_guard lk(g_lock);
 		g_titleSet = std::chrono::steady_clock::now();
 	}
+
+	void ShowSettings(const settings::View& a_view)
+	{
+		std::lock_guard lk(g_lock);
+		g_settings = a_view;
+		g_settingsSet = std::chrono::steady_clock::now();
+	}
+
+	Size ScreenSize() { return { g_width, g_height }; }
 }

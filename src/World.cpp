@@ -181,6 +181,11 @@ namespace sf::world
 		return a_cell && (!g_statesMakeSense || a_cell->IsInteriorCell() || a_cell->IsAttached());
 	}
 
+	int CellsApart(const RE::NiPoint3& a_one, const RE::NiPoint3& a_other)
+	{
+		return std::max(std::abs(stream::CellIndex(a_one.x) - stream::CellIndex(a_other.x)), std::abs(stream::CellIndex(a_one.y) - stream::CellIndex(a_other.y)));
+	}
+
 	RE::TESObjectCELL* LoadedCellBeside(const RE::TESObjectCELL* a_cell)
 	{
 		auto tes = RE::TES::GetSingleton();
@@ -263,11 +268,15 @@ namespace sf::world
 		if (!lists || !player)
 			return false;
 		constexpr float kDroneRadius = 6.0f;  // ~9 cm
+		constexpr float kNear = 3000.0f;      // bigger than a dragon
 		for (auto& handle : lists->highActorHandles) {
 			auto actor = handle.get();
-			if (!actor || actor.get() == player || actor->IsDead())
+			if (!actor || actor.get() == player)
 				continue;
+			// Far away first: their size is read from their body, which may be loading or unloading right now.
 			const auto pos = actor->GetPosition();
+			if ((pos - a_point).Length() > kNear || !actor->Is3DLoaded() || actor->IsDead())
+				continue;
 			const float scale = actor->GetScale();
 			const auto bmax = actor->GetBoundMax();
 			const auto bmin = actor->GetBoundMin();

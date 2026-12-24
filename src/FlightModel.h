@@ -84,7 +84,7 @@ namespace sf
 		double cameraUptiltDeg{ 25.0 };
 	};
 
-	// Stick inputs, already normalised. roll/pitch/yaw in [-1,1], throttle in [0,1].
+	// Stick inputs, already normalized. roll/pitch/yaw in [-1,1], throttle in [0,1].
 	// pitch: +1 = stick forward (nose down). roll: +1 = right. yaw: +1 = right.
 	struct Sticks
 	{

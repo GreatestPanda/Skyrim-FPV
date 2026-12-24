@@ -32,11 +32,16 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -Isrc -Itests tests/radio_test.cpp src/Calibration.cpp -o radio_test
           ./radio_test
 
+      - name: FPV Settings
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -Isrc -Itests tests/screen_test.cpp src/Settings.cpp src/FlightModel.cpp -o screen_test
+          ./screen_test dist/SKSE/Plugins/SkyrimFPV.ini
+
       - name: Whole flights, in a stand-in for Skyrim
         run: |
           g++ -std=c++23 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Wno-unused-parameter \
             -include tests/fakegame/Clock.h -Itests/fakegame -Isrc -Itests tests/game_test.cpp \
-            src/{Blaster,Calibration,Caster,Drone,FlightModel,Hooks,Portal,View,World}.cpp -o game_test
+            src/{Blaster,Calibration,Caster,Drone,FlightModel,Hooks,Menu,Portal,Settings,View,World}.cpp -o game_test
           ./game_test
           ./game_test --own-view
 
@@ -61,6 +66,12 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -static -Wall -Wextra -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Isrc -Itests tests/input_test.cpp src/Input.cpp -ldinput8 -ldxguid -o input_test.exe
           ./input_test.exe
+
+      - name: Crash recorder
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -static -Wall -Wextra -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Isrc -Itests tests/crash_test.cpp src/CrashTrail.cpp -o crash_test.exe
+          ./crash_test.exe
 
       - name: Windows installer
         shell: powershell

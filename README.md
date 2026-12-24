@@ -25,6 +25,8 @@ Three Conjuration spells, all **free to cast**:
 - **HUD in Skyrim's style, out of its way:** the spell's name and a **distance meter** at the right edge, clear
   of the compass, enemy health, messages and your own bars. Live **stick gimbals** so people watching can see
   your inputs, and a small *SlowBlinkFPV* tag.
+- **Settings in the game:** rates with a live curve, camera angle, field of view, throttle, the drone's feel and
+  your radio, right in the pause menu. [See below](#settings).
 - **Calibration wizard:** maps any radio on your first cast, with no config editing.
 - **Offline and free:** no accounts, no downloads while you play, nothing sent anywhere.
 
@@ -141,7 +143,7 @@ choose **BLE Joystick** (the module doesn't transmit to receivers in this mode),
 3. "Radio calibrated. Fly!" means you're flying immediately, so have some throttle ready.
 
 The calibration is saved to `SkyrimFPV_Calibration.ini`, which updates never touch.
-To redo it, set `Calibrate = 1` in `SkyrimFPV.ini`.
+To redo it: pause → **FPV Settings** → **Radio** → **Calibrate**, then cast.
 
 ### Controls (Mode 2)
 | Input | Action |
@@ -159,21 +161,24 @@ from the last flight never sets off a Kamikaze in your face.
 
 ## Settings
 
-`Data/SKSE/Plugins/SkyrimFPV.ini`. Changes count the next time the game starts, and updates keep them. Highlights:
+**Pause the game, then press View** (Steam Deck), **Back** (Xbox pad) or **F8**. Works with the buttons, the
+keyboard or the mouse. Changes count right away, even in the middle of a flight, and are saved when you go back.
 
-| Section | Key | Default | What |
-|---|---|---|---|
-| `[Input]` | `Calibrate` | 0 | 1 = run the wizard on the next cast |
-| `[Input]` | `DebugInput` | 0 | 1 = show raw axis values on screen |
-| `[Rates]` | `RollRcRate` … `YawExpo` | 1.0 / 0.70 / 0.0 | Betaflight rates |
-| `[Quad]` | `MaxThrustN`, `MassKg`, `Drag*`, `CameraUptiltDeg` | 5" freestyle | Flight feel |
-| `[Spell]` | `MaxFlightSeconds` | 0 | 0 = unlimited |
-| `[Spell]` | `WeaponRangeMeters` | 300 | Range of Kamikaze and Blaster |
-| `[Spell]` | `BlasterFireRate` | 4 | Shots per second |
-| `[Spell]` | `LandingEffect` | the Daedra portal | `none` = Teleport lands you without it |
-| `[Spell]` | `GiveSpellOnLoad` | 1 | Add the FPV spells when a save loads |
-| `[Camera]` | `RollView` | 1 | The picture leans with the drone. 0 = level horizon |
-| `[Camera]` | `ShowSticks` | 1 | Stick gimbals on screen |
+![The rates page of FPV Settings](assets/settings.png)
+
+| Page | What's on it |
+|---|---|
+| **Rates** | RC rate, super rate and expo for roll, pitch and yaw: the same numbers as in Betaflight or Uncrashed, with the curve and degrees per second. Or start from a ready-made set |
+| **Camera** | Camera angle, field of view, whether the picture leans with the drone, stick gimbals on screen |
+| **Drone** | Throttle mid, expo and idle, power, air drag, motor response, gravity |
+| **Radio** | Your sticks and trigger live, calibrate again, deadbands, fly without a radio |
+| **Spells** | Ranges, time in the air, Blaster's rate of fire, the landing portal, launch height |
+
+**X** (or R) puts one setting back to its default, **Y** (or P) twice the whole page.
+
+It's all in `Data/SKSE/Plugins/SkyrimFPV.ini` too, along with a few things that aren't on the screen: which radio
+to use, a second switch to end a flight, and which spells Kamikaze and Blaster fall back on. Changes to the file
+count the next time the game starts. Updates keep your settings either way.
 
 ---
 
@@ -184,8 +189,10 @@ from the last flight never sets off a Kamikaze in your face.
 - Windows: `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimFPV.log`
 
 Next to it: `SkyrimFPV.previous.log` (the session before, so it survives a restart after a crash) and
-`SkyrimFPV.crash.log` (where a crash happened). [Open an issue](../../issues) with those if something goes wrong.
-On Steam Deck, this shows the end of all of them:
+`SkyrimFPV.crash.log`, where the last thing a crash leaves is a line with **THE GAME ENDED HERE**: what went wrong,
+where, and what the mod was doing. Lines above it without those words are faults the game caught itself.
+[Open an issue](../../issues) with those files if something goes wrong. On Steam Deck, this shows the end of all of
+them:
 ```
 find ~/.local/share/Steam/steamapps /run/media -name 'SkyrimFPV*.log' -exec tail -n 40 {} + 2>/dev/null
 ```
@@ -196,8 +203,9 @@ find ~/.local/share/Steam/steamapps /run/media -name 'SkyrimFPV*.log' -exec tail
 | "No radio found" when casting | Connect the radio first (USB Joystick mode or BLE paired), then cast again |
 | "Waiting for your radio" | It's connected but silent. Move a stick; if nothing happens, reconnect it |
 | The trigger does nothing | Flip it off once: it doesn't count if it was already on when you cast |
-| Wrong switch is the trigger | *TRIGGER* shows between the sticks while it's on. Set `Calibrate = 1` and redo the wizard |
-| Sticks wrong or reversed | Set `Calibrate = 1` and redo the wizard |
+| Wrong switch is the trigger | *TRIGGER* shows between the sticks while it's on. FPV Settings → Radio → Calibrate, then cast |
+| Sticks wrong or reversed | FPV Settings → Radio shows what the mod sees. Calibrate there, then cast |
+| It turns too fast or too slow | FPV Settings → Rates. Copy the numbers from Betaflight or Uncrashed |
 | Landed for no visible reason | Run `grep Impact` on the log: each impact logs what it hit |
 | Flying through things | Look at the `World:` lines in the log (one every 5 s): state 7 means the area under the drone was loaded |
 
@@ -228,13 +236,17 @@ src/Portal.*        the summoning portal they step out of
 src/World.*         cells, collision rays, creatures
 src/Blaster.*       shooting the other hand's spell
 src/Overlay.*       the on-screen display and the logo on the title screen (Dear ImGui)
+src/Menu.*          FPV Settings in the pause menu: buttons, keys, mouse
+src/Settings.*  SettingsDraw.*  Draw.h
+                    what's on that screen, and how it looks
 src/Input.*         finding and reading the radio (DirectInput)
 src/Config.*        settings and calibration files
 src/CrashTrail.*    SkyrimFPV.crash.log
 src/FlightModel.*  Calibration.*  Controls.h  Timing.h  Trigger.h  WorldStream.h
                     physics, wizard, sticks, frame timing: plain C++ without the game
-tests/              flight_test, radio_test, input_test, settings_test, both installers, and
-                    game_test: whole flights in a stand-in for Skyrim (tests/fakegame)
+tests/              flight_test, radio_test, input_test, settings_test (the files), screen_test (FPV
+                    Settings), crash_test, both installers, and game_test: whole flights in a
+                    stand-in for Skyrim (tests/fakegame)
 tools/              make_esp.py (no Creation Kit needed), make_font.py, the installers
 ```
 

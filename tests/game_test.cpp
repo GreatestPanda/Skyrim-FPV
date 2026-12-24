@@ -46,6 +46,9 @@ namespace
 	int g_prepared = 0;
 	overlay::Gauge g_gauge;
 	int g_titles = 0;  // times the logo was asked for
+	settings::View g_settings;
+	int g_settingsShown = 0;
+	std::map<std::string, std::string> g_ini;  // what was saved
 }
 namespace sf
 {
@@ -54,6 +57,7 @@ namespace sf
 		static Config config;
 		return config;
 	}
+	void SaveSetting(const std::string&, const std::string& a_key, const std::string& a_value) { g_ini[a_key] = a_value; }
 	void SaveCalibration(const AxisMap& a_roll, const AxisMap& a_pitch, const AxisMap& a_yaw, const AxisMap& a_throttle, const SwitchSource& a_trigger)
 	{
 		auto& c = GetConfig();
@@ -93,12 +97,19 @@ namespace sf
 	{
 		void SetGauge(const Gauge& a_gauge) { g_gauge = a_gauge; }
 		void ShowTitle() { ++g_titles; }
+		void ShowSettings(const settings::View& a_view)
+		{
+			g_settings = a_view;
+			++g_settingsShown;
+		}
+		Size ScreenSize() { return { 1280, 800 }; }
 	}
 	namespace crash
 	{
 		Doing::Doing(const char*) :
 			_before(nullptr) {}
 		Doing::~Doing() {}
+		Memory MemoryNow() { return { 5, 3, 15 }; }
 	}
 }
 
@@ -162,6 +173,7 @@ namespace
 		int outsideLoaded{ 0 };  // player updates in a cell that isn't loaded
 		int bothBodies{ 0 };     // frames in a normal view with the wrong body showing
 		double nobody{ 0 };      // s with neither showing
+		int robbed{ 0 };         // times an unloading cell took their cell away: it had them on its list
 		int leftBehind{ 0 };     // frames of flight with the player in another cell than the drone: distant land flickers
 		bool idleCamera{ false };
 		std::mt19937 rng{ 5 };
@@ -188,10 +200,12 @@ namespace
 
 		void LetGo(RE::TESObjectCELL& a_cell)
 		{
-			if (a_cell.references.erase(&player))
+			if (a_cell.runtime.references.erase(&player)) {
 				player.parentCell = nullptr;
+				robbed += drone::IsActive();
+			}
 		}
-		void Recentre(const NiPoint3& a_on, bool a_atOnce = false)
+		void Recenter(const NiPoint3& a_on, bool a_atOnce = false)
 		{
 			auto& t = tes();
 			const int cx = Index(a_on.x), cy = Index(a_on.y);
@@ -257,8 +271,8 @@ namespace
 		void Register(RE::TESObjectCELL* a_cell)
 		{
 			if (player.parentCell && player.parentCell->alive == RE::TESObjectCELL::kAlive)
-				player.parentCell->references.erase(&player);
-			a_cell->references.insert(&player);
+				player.parentCell->runtime.references.erase(&player);
+			a_cell->runtime.references.insert(&player);
 			player.parentCell = a_cell;
 		}
 
@@ -312,7 +326,7 @@ namespace
 			player.flags.isInThirdPersonMode = a_firstPerson;  // so that the next line counts as a change
 			SwitchBody(a_firstPerson);
 			camera.currentState = a_firstPerson ? static_cast<RE::TESCameraState*>(&first) : &third;
-			Recentre(player.data.location, true);
+			Recenter(player.data.location, true);
 			Register(CellOf(player.data.location));
 			lists.highActorHandles.push_back({ &player });
 		}
@@ -395,7 +409,7 @@ namespace
 			if (loadingFor > 0 && (loadingFor -= dt) <= 0) {
 				ui.loading = ui.paused = false;
 				if (arriving) {
-					Recentre(*arriving, true);
+					Recenter(*arriving, true);
 					player.data.location = *arriving;
 					Register(CellOf(*arriving));
 					arriving.reset();
@@ -432,7 +446,7 @@ namespace
 				updateCamera();
 			}
 			if (!ui.loading) {
-				Recentre(InFree() ? root.world.translate : player.data.location);
+				Recenter(InFree() ? root.world.translate : player.data.location);
 				FinishLoading();
 			}
 			if (InFree() && g_gauge.visible && !tes().interiorCell && Loaded(root.world.translate))
@@ -746,12 +760,15 @@ namespace
 		say(G->bothBodies > 0, "wrong body showing for " + std::to_string(G->bothBodies) + " frames");
 		say(p.stats.byCharGenFlag.any(RE::PlayerCharacter::ByCharGenFlag::kDisableSaving), "saving still blocked");
 		say(!p.parentCell || p.parentCell != G->CellOf(p.data.location), "in the wrong cell");
-		say(p.parentCell && !p.parentCell->references.contains(&p), "not on their cell's list");
+		say(p.parentCell && !p.parentCell->runtime.references.contains(&p), "not on their cell's list");
+		for (const auto& [at, cell] : G->cells)
+			say(cell && cell.get() != p.parentCell && cell->runtime.references.contains(&p), "still on another cell's list");
+		say(G->robbed > 0 && !a_outranLoading, "an unloading cell took their cell away " + std::to_string(G->robbed) + " times");
 		say(G->idleCamera, "the idle camera started");
 		say(outside > 0 && !a_outranLoading, "updated " + std::to_string(outside) + " times in a cell that wasn't loaded");
 		// One frame each time a cell lets go of them, until their next update
 		say(G->leftBehind > 3, "in another cell than the drone for " + std::to_string(G->leftBehind) + " frames");
-		G->leftBehind = G->outsideLoaded = 0;
+		G->leftBehind = G->outsideLoaded = G->robbed = 0;
 		say(RE::Projectile::alive > 0 && G->player.right != &g_spells[2], "something is still being shot");
 		say(RE::BSSoundHandle::playing > 0, "a sound is still playing");
 		say(g_gauge.visible || g_gauge.veil, "the display is still on");
@@ -793,6 +810,12 @@ int main(int argc, char** argv)
 	RE::VTABLE_FreeCameraState[0].slots[4] = reinterpret_cast<std::uintptr_t>(+[](RE::FreeCameraState*, RE::NiQuaternion& q) { G->OwnRotation(q); });
 	RE::VTABLE_FreeCameraState[0].slots[5] = reinterpret_cast<std::uintptr_t>(+[](RE::FreeCameraState* s, NiPoint3& p) { p = s->translation; });
 	RE::VTABLE_MainMenu[0].slots[5] = reinterpret_cast<std::uintptr_t>(+[](RE::MainMenu*, float, std::uint32_t) {});
+	RE::VTABLE_JournalMenu[0].slots[5] = reinterpret_cast<std::uintptr_t>(+[](RE::JournalMenu*, float, std::uint32_t) {});
+	static int menusGot = 0;  // batches of input the game's own menus got
+	RE::VTABLE_MenuControls[0].slots[1] = reinterpret_cast<std::uintptr_t>(+[](RE::BSTEventSink<RE::InputEvent*>*, RE::InputEvent* const*, RE::BSTEventSource<RE::InputEvent*>*) {
+		++menusGot;
+		return RE::BSEventNotifyControl::kContinue;
+	});
 	hooks::Install();
 
 	const char* names[3] = { "FPV Teleport", "FPV Kamikaze", "FPV Blaster" };
@@ -854,12 +877,12 @@ int main(int argc, char** argv)
 			const auto wrong = Wrong(last, firstPerson);
 			return !wrong.empty() ? wrong : std::format("(cruised at {:.0f} m/s, standing where it hit {:.2f} s later)", cruise, t);
 		});
-		for (const double metres : { 40.0, 150.0, 290.0 })
-			test(std::format("Kamikaze into the ground at {:.0f} m{}", metres, who).c_str(), [&]() -> std::string {
+		for (const double meters : { 40.0, 150.0, 290.0 })
+			test(std::format("Kamikaze into the ground at {:.0f} m{}", meters, who).c_str(), [&]() -> std::string {
 				NewGame(home, firstPerson);
 				Pilot pilot;
 				Cast(Kind::kKamikaze);
-				if (Until(100, [&] { return Flown(home) > metres - 15; }, Cruise(pilot, 20, 2.0, 15)) < 0)
+				if (Until(100, [&] { return Flown(home) > meters - 15; }, Cruise(pilot, 20, 2.0, 15)) < 0)
 					return "didn't get there";
 				NiPoint3 last;
 				Until(30, [&] { return !g_gauge.visible; }, [&] {
@@ -892,10 +915,10 @@ int main(int argc, char** argv)
 	using Data = RE::TESDataHandler;
 	const auto unseen = [] { return Game::Hidden(G->player.figure) && Game::Hidden(G->player.arms); };
 	// A short hop, and down. Where it struck.
-	const auto hop = [&](Pilot& a_pilot, Kind a_kind, double a_metres) {
+	const auto hop = [&](Pilot& a_pilot, Kind a_kind, double a_meters) {
 		Cast(a_kind);
 		const auto from = view::Position();
-		Until(60, [&] { return Flown(from) > a_metres; }, Cruise(a_pilot, 15, 0.4, 15));
+		Until(60, [&] { return Flown(from) > a_meters; }, Cruise(a_pilot, 15, 0.4, 15));
 		NiPoint3 last;
 		Until(30, [&] { return !g_gauge.visible; }, [&] {
 			last = view::Position();
@@ -1032,6 +1055,260 @@ int main(int argc, char** argv)
 		ui.loading = false;
 		menu.uiMovie = nullptr;
 		return loading ? "while loading" : !shows("Main") ? "not without a movie" : "";
+	});
+
+	// ---------------- the settings in the pause menu ----------------
+	struct Buttons
+	{
+		using Device = RE::INPUT_DEVICE;
+		RE::JournalMenu journal;
+		// One frame of the pause menu with some input. True if the game's own menus got it.
+		bool Send(RE::InputEvent* a_events)
+		{
+			const int before = menusGot;
+			reinterpret_cast<RE::BSEventNotifyControl (*)(RE::BSTEventSink<RE::InputEvent*>*, RE::InputEvent* const*, RE::BSTEventSource<RE::InputEvent*>*)>(
+				RE::VTABLE_MenuControls[0].slots[1])(nullptr, &a_events, nullptr);
+			if (RE::UI::GetSingleton()->IsMenuOpen(RE::JournalMenu::MENU_NAME))
+				reinterpret_cast<void (*)(RE::JournalMenu*, float, std::uint32_t)>(RE::VTABLE_JournalMenu[0].slots[5])(&journal, 0.016f, 0);
+			return menusGot > before;
+		}
+		bool Button(Device a_device, std::uint32_t a_id, float a_value, float a_held)
+		{
+			RE::ButtonEvent e;
+			e.device = a_device;
+			e.idCode = a_id;
+			e.value = a_value;
+			e.heldDownSecs = a_held;
+			return Send(&e);
+		}
+		// Down, held and up again. How many frames of it the game's menus got.
+		int Press(std::uint32_t a_id, Device a_device = Device::kGamepad, float a_seconds = 0.1f)
+		{
+			int got = Button(a_device, a_id, 1, 0);
+			for (float t = 1 / 60.0f; t < a_seconds; t += 1 / 60.0f)
+				got += Button(a_device, a_id, 1, t);
+			return got + Button(a_device, a_id, 0, a_seconds);
+		}
+		void Mouse(int a_x, int a_y)
+		{
+			RE::MouseMoveEvent e;
+			e.device = Device::kMouse;
+			e.type = RE::INPUT_EVENT_TYPE::kMouseMove;
+			e.mouseInputX = a_x;
+			e.mouseInputY = a_y;
+			Send(&e);
+		}
+		void MouseTo(float a_x, float a_y) { Mouse(static_cast<int>(std::lround(a_x - g_settings.cursorX)), static_cast<int>(std::lround(a_y - g_settings.cursorY))); }
+		void Pause(bool a_on)
+		{
+			auto& ui = *RE::UI::GetSingleton();
+			ui.paused = a_on;
+			a_on ? void(ui.open.insert(RE::JournalMenu::MENU_NAME)) : void(ui.open.erase(RE::JournalMenu::MENU_NAME));
+			Send(nullptr);
+		}
+		// It opens where they left it the last time.
+		void Page(int a_page)
+		{
+			while (g_settings.page != a_page)
+				Press(0x200);
+			while (g_settings.selected != 0)
+				Press(1);
+		}
+		~Buttons()
+		{
+			Pause(false);
+			g_ini.clear();
+		}
+	};
+	constexpr std::uint32_t kUp = 1, kDown = 2, kRight = 8, kView = 0x20, kRB = 0x200, kA = 0x1000, kB = 0x2000, kX = 0x4000;
+	test("Pause menu: View opens the settings, B closes them, and the game's menus notice nothing", [&]() -> std::string {
+		NewGame(home, true);
+		Buttons b;
+		g_settingsShown = 0;
+		b.Press(0x1E, RE::INPUT_DEVICE::kKeyboard);
+		if (!b.Press(kView))
+			return "kept the button outside the pause menu";
+		if (g_settingsShown)
+			return "drawn outside the pause menu";
+		b.Pause(true);
+		if (!g_settingsShown || g_settings.open || !g_settings.pad)
+			return "doesn't say how to open it";
+		if (!b.Press(kDown))
+			return "the pause menu doesn't work any more";
+		if (b.Press(kView))
+			return "the pause menu got View";
+		if (!g_settings.open || !g_settings.pad)
+			return "didn't open";
+		int got = b.Press(kDown) + b.Press(kRight) + b.Press(kRB) + b.Press(kA) + b.Press(kX) + b.Press(kUp);
+		if (got)
+			return "the pause menu got buttons meant for the settings";
+		if (b.Press(kB))
+			return "the pause menu got B: it would have closed";
+		if (g_settings.open)
+			return "didn't close";
+		if (!b.Press(kB))
+			return "keeps B for itself afterwards";
+		return "";
+	});
+	test("Settings: a change counts at once, is saved when they leave, and reaches a flight that waits", [&]() -> std::string {
+		NewGame(home, true);
+		Pilot pilot;
+		Cast(Kind::kTeleport);
+		Until(100, [&] { return Flown(home) > 60; }, Cruise(pilot, 15, 0.3, 30));
+		{
+			Buttons b;
+			b.Pause(true);
+			b.Press(kView);
+			b.Page(1);  // camera angle
+			b.Press(kRight);
+			if (GetConfig().flight.cameraUptiltDeg != 26)
+				return "the camera angle is " + std::to_string(GetConfig().flight.cameraUptiltDeg);
+			RE::sounds.clear();
+			b.Press(kRight, RE::INPUT_DEVICE::kGamepad, 1.0f);
+			if (RE::sounds.size() != 1)
+				return "a click for every degree";
+			const double angle = GetConfig().flight.cameraUptiltDeg;
+			if (angle < 34 || angle > 45)
+				return "a second to the right went to " + std::to_string(angle);
+			b.Press(kDown);  // field of view
+			b.Press(kRight, RE::INPUT_DEVICE::kGamepad, 1.2f);
+			if (!g_ini.empty())
+				return "saved with every step";
+			b.Press(kB);
+			if (g_ini.size() != 2 || g_ini["CameraUptiltDeg"] != std::to_string(static_cast<int>(angle)) || g_ini["FieldOfView"] != std::to_string(static_cast<int>(GetConfig().fieldOfView)))
+				return "saved " + std::to_string(g_ini.size()) + " lines";
+			b.Pause(false);
+		}
+		const auto before = view::Position();
+		Pilot::HandsOff();
+		Until(0.2, [] { return false; });
+		if (G->camera.data2.worldFOV != static_cast<float>(GetConfig().fieldOfView))
+			return "the picture is " + std::to_string(G->camera.data2.worldFOV) + " wide";
+		if (Apart(before, view::Position()) > 1000 || pilot.frozen)
+			return "the flight jumped";
+		Pilot::Trigger(true);
+		const auto at = view::Position();
+		Until(30, Over);
+		GetConfig() = Config{};
+		if (G->camera.data2.worldFOV != 70)
+			return "the game's own field of view didn't come back";
+		return Wrong(at, true, 200);
+	});
+	test("Settings: keyboard, stick and mouse", [&]() -> std::string {
+		NewGame(home, true);
+		Buttons b;
+		using D = RE::INPUT_DEVICE;
+		b.Pause(true);
+		b.Press(0x42, D::kKeyboard);
+		if (!g_settings.open || g_settings.pad)
+			return "F8 didn't open it with the keyboard's buttons";
+		b.Page(0);
+		b.Press(0xD0, D::kKeyboard);
+		b.Press(0xCD, D::kKeyboard);
+		if (std::fabs(GetConfig().flight.roll.rcRate - 1.01) > 1e-6)
+			return "the arrow keys don't change it";
+		b.Press(0x13, D::kKeyboard);
+		if (GetConfig().flight.roll.rcRate != 1.0)
+			return "R doesn't reset it";
+		// The stick: once at first, then again and again, until it's let go
+		RE::ThumbstickEvent stick;
+		stick.device = D::kGamepad;
+		stick.type = RE::INPUT_EVENT_TYPE::kThumbstick;
+		stick.idCode = 0x0B;
+		stick.yValue = -1;
+		b.Send(&stick);
+		if (g_settings.selected != 2)
+			return "the stick moved to row " + std::to_string(g_settings.selected);
+		const double from = G->now;
+		while (G->now - from < 0.8) {
+			G->Frame();
+			RE::UI::GetSingleton()->paused = true;
+			b.Send(&stick);
+		}
+		if (g_settings.selected < 5)
+			return "holding it doesn't go on";
+		stick.yValue = 0.1f;
+		b.Send(&stick);
+		// The mouse
+		b.Mouse(1, 1);
+		if (!g_settings.cursor)
+			return "no mouse";
+		auto place = settings::Place(g_settings, 1280, 800);
+		b.MouseTo(place.bar[3].x + place.bar[3].w * 0.5f, place.bar[3].y + 5);
+		if (g_settings.selected != 3)
+			return "pointing doesn't choose";
+		b.Button(D::kMouse, 0, 1, 0);
+		if (std::fabs(GetConfig().flight.roll.expo - 0.5) > 0.02)
+			return "a click on the bar gives " + std::to_string(GetConfig().flight.roll.expo);
+		b.Mouse(30, 60);
+		b.Button(D::kMouse, 0, 1, 0.1f);
+		if (GetConfig().flight.roll.expo < 0.55 || g_settings.selected != 3)
+			return "it can't be dragged";
+		b.Button(D::kMouse, 0, 0, 0.2f);
+		b.MouseTo(place.tab[4].x + 20, place.tab[4].y + 10);
+		b.Button(D::kMouse, 0, 1, 0);
+		b.Button(D::kMouse, 0, 0, 0.1f);
+		if (g_settings.page != 4)
+			return "a click on Spells goes to page " + std::to_string(g_settings.page);
+		b.Press(0x01, D::kKeyboard);
+		if (g_settings.open)
+			return "Escape doesn't close it";
+		GetConfig() = Config{};
+		return g_ini.contains("RollExpo") ? "" : "not saved";
+	});
+	test("Settings: the pause menu closes underneath, or the console opens on top", [&]() -> std::string {
+		NewGame(home, true);
+		Buttons b;
+		b.Pause(true);
+		b.Press(kView);
+		b.Page(0);
+		b.Press(kDown);
+		b.Press(kRight);
+		auto& ui = *RE::UI::GetSingleton();
+		ui.open.insert(RE::Console::MENU_NAME);
+		g_settingsShown = 0;
+		if (!b.Press(kB))
+			return "the console doesn't get its buttons";
+		if (g_settingsShown)
+			return "drawn over the console";
+		ui.open.erase(RE::Console::MENU_NAME);
+		b.Pause(false);
+		if (!g_ini.contains("RollRcRate"))
+			return "the change wasn't saved";
+		b.Pause(true);
+		GetConfig() = Config{};
+		return g_settings.open ? "still open the next time" : "";
+	});
+	test("Settings: calibrate again, and the portal switched off", [&]() -> std::string {
+		NewGame(home, true);
+		{
+			Buttons b;
+			b.Pause(true);
+			b.Press(kView);
+			b.Page(3);
+			if (g_settings.radio.empty() || g_settings.panel != settings::Panel::kRadio)
+				return "the radio doesn't show";
+			b.Press(kA);
+			if (!GetConfig().calibrate)
+				return "not set to calibrate";
+			b.Press(kA);
+			b.Page(4);
+			while (g_settings.rows[static_cast<std::size_t>(g_settings.selected)].name != "Portal when you land")
+				b.Press(kDown);
+			b.Press(kA);
+		}
+		if (GetConfig().calibrate || GetConfig().landingEffect != "none")
+			return "the switches don't switch";
+		using Data = RE::TESDataHandler;
+		Data::placed.clear();
+		Pilot pilot;
+		Cast(Kind::kTeleport);
+		Until(100, [&] { return Flown(home) > 60; }, Cruise(pilot, 15, 0.3, 30));
+		Pilot::Trigger(true);
+		const auto at = view::Position();
+		Until(30, Over);
+		GetConfig() = Config{};
+		return !Data::placed.empty() ? "a portal all the same" : Wrong(at, true, 200);
 	});
 
 	test("Kamikaze: the trigger sets it off in the air", [&]() -> std::string {
@@ -1434,10 +1711,15 @@ int main(int argc, char** argv)
 		Until(30, Over);
 		return Wrong(home, true, 120, 60);
 	});
-	test("A cell from the start of a long flight is thrown out minutes later: no crash", [&]() -> std::string {
+	test("Coming off the first cell's list fails, and that cell is thrown out minutes later: no crash", [&]() -> std::string {
 		Quirks q;
 		q.clearWhenLeaving = false;
+		const struct Unstick
+		{
+			~Unstick() { RE::TESObjectCELL::RUNTIME_DATA::List::stuck = false; }
+		} unstick;
 		NewGame(home, true, q);
+		RE::TESObjectCELL::RUNTIME_DATA::List::stuck = true;
 		Pilot pilot;
 		Cast(Kind::kTeleport);
 		Until(400, [&] { return Flown(home) > 260; }, Cruise(pilot, 28, 0.7, 40));
@@ -1491,7 +1773,7 @@ int main(int argc, char** argv)
 				a[1] = -1;
 			else if (has("ROLL"))
 				a[0] = 1;
-			else if (has("CENTRE"))
+			else if (has("CENTER"))
 				a[0] = a[1] = a[3] = 0;
 			else if (has("TRIGGER switch ON"))
 				a[5] = 1;

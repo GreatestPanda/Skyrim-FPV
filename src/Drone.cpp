@@ -95,6 +95,8 @@ namespace sf::drone
 
 		clock::time_point g_lastFrame{};
 		double g_sinceReport{ 0 };
+		double g_played{ 0 };  // s, without menus and loading screens
+		int g_flights{ 0 };
 		std::string g_radioName;  // the one they were last told about
 		RE::SpellItem* g_payload{ nullptr };
 		// Set from the spell-cast event, on whatever thread that runs; -1 = nothing to launch.
@@ -660,9 +662,22 @@ namespace sf::drone
 			g_sinceReport = 0;
 			g.lastStep = clock::now();
 			g.phase = Phase::kFlying;
+			++g_flights;
 			SKSE::log::info("{} launched, flying with {}", Name(a_kind), in.deviceName);
 			if (std::exchange(g_radioName, in.deviceName) != in.deviceName)
 				Notify(std::format("{} ({})", Name(a_kind), in.deviceName));
+		}
+
+		// Tells from the log alone how far a session got, and whether memory was running out.
+		void Heartbeat(double a_dt)
+		{
+			constexpr double kEvery = 60.0;
+			const auto before = std::floor(g_played / kEvery);
+			g_played += a_dt;
+			if (std::floor(g_played / kEvery) == before)
+				return;
+			const auto memory = crash::MemoryNow();
+			SKSE::log::info("Played {:.0f} min, {} flights | memory: game {:.1f} GB, {:.1f} GB left", g_played / 60.0, g_flights, memory.game, memory.left);
 		}
 
 		bool Paused(RE::UI* a_ui) { return a_ui->GameIsPaused(); }
@@ -676,6 +691,7 @@ namespace sf::drone
 		g_launch = static_cast<int>(a_kind);
 	}
 	bool IsActive() { return g.phase != Phase::kIdle; }
+	void SettingsChanged() { g.model.params = GetConfig().flight; }
 
 	void Fly()
 	{
@@ -709,6 +725,7 @@ namespace sf::drone
 			return;
 		}
 
+		Heartbeat(dt);
 		if (const int kind = g_launch.exchange(-1); kind >= 0)
 			Launch(static_cast<Kind>(kind));
 		if (g.phase != Phase::kIdle) {

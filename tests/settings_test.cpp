@@ -94,6 +94,22 @@ int main(int argc, char** argv)
 		CHECK(Read("test.ini").find("Calibrate=0") != std::string::npos && Read("test.ini").find("RollDeadband=0.03") != std::string::npos,
 			"and the rest of the INI keeps its settings");
 	}
+	// What the settings screen changes goes into the same file, and nothing else in it does.
+	{
+		Load("; My own notes\r\n[Camera]\r\n; leans with the drone\r\nRollView = 1\r\nFieldOfView = 0\r\n[Quad]\r\nCameraUptiltDeg = 25\r\nMassKg = 0.7\r\n");
+		SaveSetting("Quad", "CameraUptiltDeg", "38");
+		SaveSetting("Camera", "FieldOfView", "95");
+		SaveSetting("Rates", "RollExpo", "0.15");
+		LoadConfig("test.ini");
+		const auto& c = GetConfig();
+		CHECK(Same(c.flight.cameraUptiltDeg, 38) && Same(c.fieldOfView, 95) && Same(c.flight.roll.expo, 0.15), "a setting changed in the game is there after a restart");
+		const auto text = Read("test.ini");
+		CHECK(Same(c.flight.massKg, 0.7) && c.rollView && text.find(";Myownnotes") != std::string::npos && text.find(";leanswiththedrone") != std::string::npos,
+			"...and the rest of the file is as it was, comments too");
+		CHECK(Same(Load("[Camera]\r\nFieldOfView = 500\r\n").fieldOfView, 150) && Same(Load("[Camera]\r\nFieldOfView = 12\r\n").fieldOfView, 30) &&
+				  Same(Load("[Camera]\r\nFieldOfView = -3\r\n").fieldOfView, 0),
+			"a field of view nobody can fly with isn't used");
+	}
 	// Older builds could "calibrate" a radio before it had sent anything: throttle at rest exactly 0.
 	{
 		const Config c = Load("", "[Input]\r\nThrottleAxis=3\r\nThrottleCenter=0.0000\r\nThrottleRange=1.0000\r\n[Calibration]\r\nDone=1\r\n");

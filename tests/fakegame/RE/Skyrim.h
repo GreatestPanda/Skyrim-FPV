@@ -234,6 +234,20 @@ namespace RE
 	};
 
 	// ---------------- cells ----------------
+	struct BSSpinLock
+	{
+		int held{ 0 };
+	};
+	struct BSSpinLockGuard
+	{
+		explicit BSSpinLockGuard(BSSpinLock& a_lock) : lock(a_lock)
+		{
+			if (lock.held++)
+				throw fake::Crash("a lock taken twice");
+		}
+		~BSSpinLockGuard() { --lock.held; }
+		BSSpinLock& lock;
+	};
 	struct EXTERIOR_DATA
 	{
 		std::int32_t cellX, cellY;
@@ -252,7 +266,18 @@ namespace RE
 		EXTERIOR_DATA at{};
 		bool interior{ false };
 		std::uint32_t alive{ kAlive };
-		std::set<TESObjectREFR*> references;
+		struct RUNTIME_DATA
+		{
+			struct List : std::set<TESObjectREFR*>
+			{
+				using std::set<TESObjectREFR*>::erase;
+				static inline bool stuck{ false };  // finds nobody
+				std::size_t erase(const NiPointer<TESObjectREFR>& a_ref) { return stuck ? 0 : erase(a_ref.get()); }
+			};
+			List references;
+			BSSpinLock spinLock;
+		} runtime;
+		RUNTIME_DATA& GetRuntimeData() { return runtime; }
 		bhkWorld* physics{ nullptr };
 		TESWorldSpace* space{ nullptr };
 		bool IsInteriorCell() const { return interior; }
@@ -313,6 +338,7 @@ namespace RE
 		void SetParentCell(TESObjectCELL* a_cell);
 		void SetPosition(const NiPoint3& a_at, bool);
 		NiAVObject* Get3D() const { return has3D ? const_cast<NiAVObject*>(&model) : nullptr; }
+		bool Is3DLoaded() const { return has3D; }
 		ObjectRefHandle CreateRefHandle() { return { this }; }
 		void Disable() { disabled = true; }
 		void SetDelete(bool a_set) { deleted = a_set; }
@@ -598,6 +624,7 @@ namespace RE
 		struct RUNTIME_DATA2
 		{
 			float idleTimer{ 0 };
+			float worldFOV{ 70 };
 		} data2;
 		bool refuseFree{ false };
 		RUNTIME_DATA& GetRuntimeData() { return data; }
@@ -608,7 +635,54 @@ namespace RE
 		bool ForceFirstPerson();
 		bool ForceThirdPerson();
 	};
-	inline fake::Table VTABLE_FreeCameraState[1], VTABLE_FirstPersonState[1], VTABLE_ThirdPersonState[1], VTABLE_PlayerCharacter[1], VTABLE_MainMenu[1];
+	inline fake::Table VTABLE_FreeCameraState[1], VTABLE_FirstPersonState[1], VTABLE_ThirdPersonState[1], VTABLE_PlayerCharacter[1], VTABLE_MainMenu[1],
+		VTABLE_JournalMenu[1], VTABLE_MenuControls[1];
+
+	// ---------------- buttons ----------------
+	enum class INPUT_DEVICE { kNone = -1, kKeyboard, kMouse, kGamepad };
+	enum class INPUT_EVENT_TYPE { kButton, kMouseMove, kThumbstick };
+	class ButtonEvent;
+	class InputEvent
+	{
+	public:
+		INPUT_DEVICE device{ INPUT_DEVICE::kNone };
+		INPUT_EVENT_TYPE type{ INPUT_EVENT_TYPE::kButton };
+		InputEvent* next{ nullptr };
+		INPUT_DEVICE GetDevice() const { return device; }
+		INPUT_EVENT_TYPE GetEventType() const { return type; }
+		ButtonEvent* AsButtonEvent();
+	};
+	class IDEvent : public InputEvent
+	{
+	public:
+		std::uint32_t idCode{ 0 };
+	};
+	class ButtonEvent : public IDEvent
+	{
+	public:
+		float value{ 0 }, heldDownSecs{ 0 };
+		std::uint32_t GetIDCode() const { return idCode; }
+		float HeldDuration() const { return heldDownSecs; }
+		bool IsDown() const { return value > 0 && heldDownSecs == 0; }
+		bool IsHeld() const { return value > 0 && heldDownSecs > 0; }
+		bool IsUp() const { return value == 0 && heldDownSecs > 0; }
+	};
+	inline ButtonEvent* InputEvent::AsButtonEvent() { return type == INPUT_EVENT_TYPE::kButton ? static_cast<ButtonEvent*>(this) : nullptr; }
+	class ThumbstickEvent : public IDEvent
+	{
+	public:
+		float xValue{ 0 }, yValue{ 0 };
+	};
+	class MouseMoveEvent : public IDEvent
+	{
+	public:
+		std::int32_t mouseInputX{ 0 }, mouseInputY{ 0 };
+	};
+	enum class BSEventNotifyControl { kContinue, kStop };
+	template <class E> class BSTEventSink {};
+	template <class E> class BSTEventSource {};
+	inline std::vector<std::string> sounds;
+	inline void PlaySound(const char* a_name) { sounds.push_back(a_name); }
 
 	// ---------------- interface ----------------
 	template <char... Name>
@@ -624,7 +698,6 @@ namespace RE
 	using CreationClubMenu = Named<'C', 'C'>;
 	using ModManagerMenu = Named<'M', 'o', 'd'>;
 	using MarketplaceMenu = Named<'M', 'a', 'r'>;
-	using JournalMenu = Named<'J', 'o', 'u'>;
 	struct GFxValue
 	{
 		const char* text{ nullptr };
@@ -647,6 +720,7 @@ namespace RE
 		NiPointer<GFxMovieView> uiMovie;
 	};
 	struct MainMenu : IMenu {};
+	struct JournalMenu : IMenu, Named<'J', 'o', 'u'> {};
 	class UI
 	{
 	public:

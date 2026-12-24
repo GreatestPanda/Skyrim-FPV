@@ -32,6 +32,7 @@ namespace sf::view
 			Pose pose{};
 			double settling{ 0 };   // seconds left to watch that the right body stays visible
 			double recovering{ 0 };  // seconds left to get the normal view back after Drop()
+			float ownWidth{ 0 };     // the game's field of view, in degrees
 			bool unseen{ false };    // both bodies hidden after a landing, until they step out of the portal
 			clock::time_point grabbed{};
 		} g;
@@ -80,6 +81,15 @@ namespace sf::view
 			SKSE::log::info("View: figure {}, arms {} (the game had {}, {})", right.figure ? "hidden" : "shown", right.arms ? "hidden" : "shown",
 				now.figure ? "hidden" : "shown", now.arms ? "hidden" : "shown");
 			return true;
+		}
+
+		// The field of view, in degrees. 0: the game's own.
+		void Widen(RE::PlayerCamera* a_cam, double a_degrees)
+		{
+			auto& width = a_cam->GetRuntimeData2().worldFOV;
+			const float wanted = a_degrees > 0.0 ? static_cast<float>(a_degrees) : g.ownWidth;
+			if (g.ownWidth > 0.0f && width != wanted)
+				width = wanted;
 		}
 
 		// What the console's tfc does.
@@ -178,6 +188,8 @@ namespace sf::view
 		g.pose = g.home;
 
 		g.active = EnterFreeCamera(cam);
+		if (const float width = cam->GetRuntimeData2().worldFOV; g.active && width > 10.0f && width < 170.0f)
+			g.ownWidth = width;
 		SKSE::log::info("View: {} person (figure {}, arms {}) -> drone{}", g.fromFirstPerson ? "first" : "third",
 			g.hidden.figure ? "hidden" : "shown", g.hidden.arms ? "hidden" : "shown", g.active ? "" : ": REFUSED");
 		return g.active;
@@ -205,6 +217,7 @@ namespace sf::view
 			g.grabbed = now;
 			EnterFreeCamera(cam);
 		}
+		Widen(cam, GetConfig().fieldOfView);
 		SetBodies(player, { true, true });
 		// The Deck gets no input while they fly on the radio. Without this the idle camera would start
 		// circling the player the moment a long flight ends.
@@ -218,6 +231,8 @@ namespace sf::view
 		g.active = false;
 		auto cam = RE::PlayerCamera::GetSingleton();
 		auto player = RE::PlayerCharacter::GetSingleton();
+		if (cam)
+			Widen(cam, 0);
 		if (cam && player)
 			ReturnToNormalView(cam, player);
 	}
@@ -228,6 +243,8 @@ namespace sf::view
 			return;
 		g.active = false;
 		g.recovering = 10.0;
+		if (auto cam = RE::PlayerCamera::GetSingleton())
+			Widen(cam, 0);
 		if (auto player = RE::PlayerCharacter::GetSingleton())
 			SetBodies(player, g.hidden);
 	}

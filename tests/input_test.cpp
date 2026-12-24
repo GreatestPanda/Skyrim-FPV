@@ -23,7 +23,7 @@ namespace
 		const char* name;
 		DWORD axes;
 		bool plugged{ true };
-		bool sent{ false };      // something since it was opened; until then, and while silent, everything reads centred
+		bool sent{ false };      // something since it was opened; until then, and while silent, everything reads centered
 		bool overlay{ false };   // the Steam overlay is open
 		LONG channel[8]{};
 		BYTE button[32]{};

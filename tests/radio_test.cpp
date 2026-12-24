@@ -75,7 +75,7 @@ namespace
 				ch[2] = direction[2];
 			else if (Has(a_prompt, "ROLL"))
 				ch[1] = direction[1];
-			else if (Has(a_prompt, "return to CENTRE"))
+			else if (Has(a_prompt, "return to CENTER"))
 				ch[1] = ch[2] = ch[4] = 0;
 			else if (Has(a_prompt, "TRIGGER switch ON") && trigger)
 				trigger(radio, true);
@@ -208,7 +208,7 @@ int main()
 		CHECK(state == Calibration::State::kGivenUp && t < 100, "gives up after %.0f s without anyone", t);
 	}
 
-	// What one real radio did: DirectInput says "all centred" until the first packet. That used to look like
+	// What one real radio did: DirectInput says "all centered" until the first packet. That used to look like
 	// half throttle and a trigger that was off, which armed a Kamikaze whose switch had been left on.
 	{
 		FakeRadio radio;
@@ -247,7 +247,7 @@ int main()
 		CHECK(!press(-1, 1) && !press(1, 10), "one stray reading doesn't arm it");
 		CHECK(!press(-1, 8) && press(1, 1), "flipped off and on, it fires on the first frame");
 
-		// The Steam overlay opens mid-flight: the same "all centred", but there's a last real reading.
+		// The Steam overlay opens mid-flight: the same "all centered", but there's a last real reading.
 		radio.ch[3] = 0.4;
 		press(-1, 5);
 		radio.sending = false;
@@ -267,7 +267,7 @@ int main()
 		s.axes[0] = -1.0;
 		CHECK(inside == 0 && edge > 0 && edge < 0.02 && StickValue(s, m) == -1.0, "the deadband has no jump at its edge and still reaches full stick");
 		m.index = 9;
-		CHECK(StickValue(s, m) == 0, "an axis that doesn't exist reads as centred");
+		CHECK(StickValue(s, m) == 0, "an axis that doesn't exist reads as centered");
 	}
 	// The Deck's own sticks have nothing to do with the radio's calibration.
 	{

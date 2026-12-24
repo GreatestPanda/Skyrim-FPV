@@ -20,7 +20,7 @@ int main()
 	// Betaflight rate math: rc 1.0 / super 0.7 / expo 0 should give ~667 deg/s at full stick
 	const double full = BetaflightRate(1.0, Rates{ 1.0, 0.7, 0.0 });
 	CHECK(std::fabs(full - 666.67) < 1.0, "full-stick rate %.1f deg/s (expect ~667)", full);
-	CHECK(BetaflightRate(0.0, Rates{}) == 0.0, "centre stick gives zero rate");
+	CHECK(BetaflightRate(0.0, Rates{}) == 0.0, "center stick gives zero rate");
 
 	// Hover throttle: weight / maxThrust
 	{
@@ -263,11 +263,11 @@ int main()
 		CHECK(r.uncovered > 0 && r.uncovered < 8 && r.elsewhere == 0, "8 s loading freeze at 28 m/s: %.1f s without collision, then it catches up", r.uncovered);
 
 		// Coming home from 300 m: the camera and the player leap back through loaded cells together.
-		for (const double metres : { 100.0, 200.0, 300.0 })
+		for (const double meters : { 100.0, 200.0, 300.0 })
 			for (const double load : { 0.1, 0.5, 1.0 }) {
 				World world{ load };
 				const Vec3 home{ 100, 100, 0 };
-				Vec3 player{ 100, 100 + metres * kUnits, 0 };
+				Vec3 player{ 100, 100 + meters * kUnits, 0 };
 				world.Follow(player);
 				int unloaded = 0;
 				bool there = false;
@@ -277,7 +277,7 @@ int main()
 					there = (player - home).Length() < 1.0;
 					world.Follow(player);
 				}
-				CHECK(there && unloaded == 0 && world.now < 0.1 + 2.5 * load, "back home from %.0f m in %.2f s with %.1f s loads", metres, world.now, load);
+				CHECK(there && unloaded == 0 && world.now < 0.1 + 2.5 * load, "back home from %.0f m in %.2f s with %.1f s loads", meters, world.now, load);
 			}
 	}
 

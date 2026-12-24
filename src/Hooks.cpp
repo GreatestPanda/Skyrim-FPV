@@ -2,6 +2,7 @@
 
 #include "Caster.h"
 #include "Drone.h"
+#include "Menu.h"
 #include "Overlay.h"
 #include "View.h"
 
@@ -155,12 +156,33 @@ namespace sf::hooks
 
 			static inline REL::Relocation<decltype(AdvanceMovie)> _AdvanceMovie;
 		};
+
+		// The pause menu, for the settings in it.
+		struct PauseMenu
+		{
+			static void AdvanceMovie(RE::JournalMenu* a_this, float a_interval, std::uint32_t a_time)
+			{
+				_AdvanceMovie(a_this, a_interval, a_time);
+				menu::Frame();
+			}
+
+			static inline REL::Relocation<decltype(AdvanceMovie)> _AdvanceMovie;
+		};
+		struct MenuInput
+		{
+			static RE::BSEventNotifyControl ProcessEvent(RE::BSTEventSink<RE::InputEvent*>* a_this, RE::InputEvent* const* a_event, RE::BSTEventSource<RE::InputEvent*>* a_source)
+			{
+				return menu::TakeInput(a_event) ? RE::BSEventNotifyControl::kContinue : _ProcessEvent(a_this, a_event, a_source);
+			}
+
+			static inline REL::Relocation<decltype(ProcessEvent)> _ProcessEvent;
+		};
 	}
 
 	void Install()
 	{
 		constexpr std::size_t kStateUpdate = 0x3, kStateRotation = 0x4, kStateTranslation = 0x5, kPlayerUpdate = 0xAD,
-							  kMenuAdvance = 0x5;
+							  kMenuAdvance = 0x5, kProcessEvent = 0x1;
 		REL::Relocation<std::uintptr_t> freeView{ RE::VTABLE_FreeCameraState[0] };
 		FreeCamera::_Update = freeView.write_vfunc(kStateUpdate, FreeCamera::Update);
 		FreeCamera::_GetRotation = freeView.write_vfunc(kStateRotation, FreeCamera::GetRotation);
@@ -175,6 +197,10 @@ namespace sf::hooks
 		Player::_Update = playerTable.write_vfunc(kPlayerUpdate, Player::Update);
 		REL::Relocation<std::uintptr_t> titleScreen{ RE::VTABLE_MainMenu[0] };
 		Title::_AdvanceMovie = titleScreen.write_vfunc(kMenuAdvance, Title::AdvanceMovie);
+		REL::Relocation<std::uintptr_t> pauseMenu{ RE::VTABLE_JournalMenu[0] };
+		PauseMenu::_AdvanceMovie = pauseMenu.write_vfunc(kMenuAdvance, PauseMenu::AdvanceMovie);
+		REL::Relocation<std::uintptr_t> menuInput{ RE::VTABLE_MenuControls[0] };
+		MenuInput::_ProcessEvent = menuInput.write_vfunc(kProcessEvent, MenuInput::ProcessEvent);
 		SKSE::log::info("Hooks installed");
 	}
 }

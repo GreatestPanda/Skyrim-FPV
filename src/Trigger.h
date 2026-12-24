@@ -6,7 +6,7 @@ namespace sf
 {
 	// A switch left on from the last flight must not set anything off, so it only counts once it has been
 	// seen off. Only real data from the radio is considered: a radio that hasn't sent anything yet reads as
-	// centred, which looks like "off" whatever the switch is really set to.
+	// centered, which looks like "off" whatever the switch is really set to.
 	class TriggerGate
 	{
 	public:

@@ -1,5 +1,6 @@
 #include "Portal.h"
 
+#include "Config.h"
 #include "CrashTrail.h"
 
 #include <RE/Skyrim.h>
@@ -32,7 +33,7 @@ namespace sf::portal
 		auto player = RE::PlayerCharacter::GetSingleton();
 		auto data = RE::TESDataHandler::GetSingleton();
 		auto cell = player ? player->GetParentCell() : nullptr;
-		if (!g_effect || !data || !cell)
+		if (!g_effect || !data || !cell || GetConfig().landingEffect == "none")
 			return;
 		const crash::Doing doing("opening the portal");
 		const float heading = player->GetAngleZ();

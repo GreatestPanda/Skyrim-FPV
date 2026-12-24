@@ -17,18 +17,18 @@ namespace sf::input
 	struct RawState
 	{
 		bool connected{ false };
-		// The device has sent something since it was opened. Until then every axis reads exactly centred:
+		// The device has sent something since it was opened. Until then every axis reads exactly centered:
 		// half throttle, and every switch in the middle.
 		bool live{ false };
 		// Connected, but it isn't sending: these are its last real readings (the Steam overlay is open).
 		bool stale{ false };
 		bool isGamepad{ false };       // XInput fallback (Steam Deck sticks / Xbox pad)
-		double axes[kNumAxes]{};       // normalised to [-1, 1]
+		double axes[kNumAxes]{};       // normalized to [-1, 1]
 		std::uint32_t buttons{ 0 };    // bit N = button N
 		std::string deviceName;
 	};
 
-	// Every axis exactly centred isn't a radio, it's DirectInput without data: right after opening the
+	// Every axis exactly centered isn't a radio, it's DirectInput without data: right after opening the
 	// device, and under Proton whenever the Steam overlay is open. Marks a_now as live, or replaces it with
 	// the last real reading, if there has been one.
 	inline void KeepReal(RawState& a_now, RawState& a_last)

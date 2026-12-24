@@ -1,6 +1,9 @@
 #pragma once
-// What the mod draws on top of the game's picture, with Dear ImGui: the flight display, and "with SlowBlink" on
-// the title screen. The display's meters are thin bars with pointed ends, like Skyrim's own. Std-only header.
+// What the mod draws on top of the game's picture, with Dear ImGui: the flight display, the settings screen, and
+// "with SlowBlink" on the title screen. The display's meters are thin bars with pointed ends, like Skyrim's own.
+// Std-only header.
+
+#include "Settings.h"
 
 #include <string>
 
@@ -13,8 +16,8 @@ namespace sf::overlay
 		float fraction{ 1.0f };      // 1 = full flight time left, 0 = empty
 		float secondsLeft{ 0.0f };
 		bool firing{ false };
-		int kind{ 0 };               // 0 Teleport, 1 Kamikaze, 2 Blaster (title + colour)
-		float distance{ 0 };         // metres from where it was cast
+		int kind{ 0 };               // 0 Teleport, 1 Kamikaze, 2 Blaster (title + color)
+		float distance{ 0 };         // meters from where it was cast
 		float range{ 0 };            // its limit, or 0 for none (hides the distance meter)
 		bool trigger{ false };       // the trigger switch is on
 		std::string weapon;          // Blaster: the spell the trigger fires
@@ -37,4 +40,12 @@ namespace sf::overlay
 	void SetGauge(const Gauge& a_gauge);
 	// Call every frame while Skyrim's title screen shows. It goes away by itself as well.
 	void ShowTitle();
+	// Call every frame while the pause menu is open. Goes away by itself, too.
+	void ShowSettings(const settings::View& a_view);
+	// In pixels, as of the last picture. Zero if nothing has been drawn yet.
+	struct Size
+	{
+		float width, height;
+	};
+	Size ScreenSize();
 }

@@ -23,6 +23,8 @@ namespace sf::drone
 	void Fly();    // the drone itself
 	void Frame();  // everything around it: launching, shooting, landing
 	bool IsActive();
+	// A setting was changed in the pause menu. A flight that's waiting there gets it too.
+	void SettingsChanged();
 
 	// A save being loaded mid-flight ends the flight: nothing from the old game may be touched again.
 	void OnLoadStart();

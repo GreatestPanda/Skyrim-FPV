@@ -133,6 +133,12 @@ namespace sf
 		}
 	}
 
+	void SaveSetting(const std::string& a_section, const std::string& a_key, const std::string& a_value)
+	{
+		if (!g_ini.empty())
+			WritePrivateProfileStringW(Widen(a_section).c_str(), Widen(a_key).c_str(), Widen(a_value).c_str(), g_ini.c_str());
+	}
+
 	void SaveCalibration(const AxisMap& a_roll, const AxisMap& a_pitch, const AxisMap& a_yaw, const AxisMap& a_throttle,
 		const SwitchSource& a_trigger)
 	{
@@ -219,6 +225,9 @@ namespace sf
 
 		c.rollView = ReadB(ini, "Camera", "RollView", c.rollView);
 		c.showSticks = ReadB(ini, "Camera", "ShowSticks", c.showSticks);
+		c.fieldOfView = ReadF(ini, "Camera", "FieldOfView", c.fieldOfView, 0.0, 150.0);
+		if (c.fieldOfView > 0.0)
+			c.fieldOfView = std::max(c.fieldOfView, 30.0);
 
 		// The wizard's result overrides the stick and switch mapping above.
 		if (ReadB(g_calibration, "Calibration", "Done", false)) {

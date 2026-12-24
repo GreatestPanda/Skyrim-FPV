@@ -18,6 +18,8 @@ namespace sf::world
 	RE::TESObjectCELL* CellAt(const RE::NiPoint3& a_pos);
 	// Completely loaded, with its collision.
 	bool Loaded(const RE::TESObjectCELL* a_cell);
+	// How many cells lie between two places outdoors, the longer way round. 0: the same cell.
+	int CellsApart(const RE::NiPoint3& a_one, const RE::NiPoint3& a_other);
 	// Any other completely loaded cell outdoors.
 	RE::TESObjectCELL* LoadedCellBeside(const RE::TESObjectCELL* a_cell);
 

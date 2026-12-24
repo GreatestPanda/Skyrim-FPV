@@ -25,6 +25,8 @@ namespace sf::caster
 			float health{ 0 };
 			RE::TESObjectCELL* cell{ nullptr };     // the one they were in; only valid until it unloads
 			bool cellUnloaded{ false };
+			bool triedList{ false };         // to take them off its list
+			bool offList{ false };           // ...and it worked
 			RE::TESObjectCELL* interior{ nullptr };
 			RE::TESWorldSpace* world{ nullptr };
 			bool savingBlocked{ false };
@@ -82,8 +84,24 @@ namespace sf::caster
 			g_onOldList = true;
 		}
 
+		// Every cell has a list of who is in it. When it unloads, the game takes the cell away from everyone on
+		// the list, even from a player who left long ago, and their body goes with it. So they come off the list
+		// while the cell is still there. In the air they're on nobody's; the landing puts them on the right one.
+		void TakeOffList(RE::PlayerCharacter* a_player)
+		{
+			const crash::Doing doing("taking the player off a cell's list");
+			auto& data = g.cell->GetRuntimeData();
+			const RE::BSSpinLockGuard lock(data.spinLock);
+			g.offList = data.references.erase(RE::NiPointer<RE::TESObjectREFR>(a_player)) > 0;
+			if (g.offList)
+				g_onOldList = false;
+			else
+				SKSE::log::warn("The player wasn't on the list of the cell they stood in");
+		}
+
 		void Put(RE::PlayerCharacter* a_player, const RE::NiPoint3& a_at)
 		{
+			constexpr int kStillLoaded = 2;  // cells away, with 5x5 of them loaded
 			const crash::Doing doing("carrying the player");
 			a_player->SetPosition(a_at, true);
 			g.put = a_at;
@@ -95,6 +113,10 @@ namespace sf::caster
 			if (!g.cellUnloaded && !g.interior) {
 				auto home = world::CellAt(g.home);
 				g.cellUnloaded = home != g.cell || !world::Loaded(home);
+				if (!g.cellUnloaded && !g.triedList && world::CellsApart(a_at, g.home) >= kStillLoaded) {
+					g.triedList = true;
+					TakeOffList(a_player);
+				}
 			}
 		}
 	}
@@ -212,20 +234,20 @@ namespace sf::caster
 	}
 
 	// Carrying them only changes which cell they point to, not whose list they're on. One real "move to"
-	// puts that right. It starts from the cell whose list they are on if that's still there, or any other
-	// one: moving within a cell changes no lists.
+	// puts that right. It starts from the cell whose list they are still on, or any other one: moving within a
+	// cell changes no lists.
 	void HandOver(const RE::NiPoint3& a_spot)
 	{
 		auto player = RE::PlayerCharacter::GetSingleton();
 		auto cell = world::CellAt(a_spot);
 		if (!cell || cell->IsInteriorCell())
 			return;
-		if (!g.cellUnloaded && cell == g.cell) {  // back where they started, and never off its list
+		const bool clean = !g.cellUnloaded && !g.offList;
+		if (clean && cell == g.cell) {  // back where they started, and never off its list
 			Register(player, cell);
 			g_onOldList = false;
 			return;
 		}
-		const bool clean = !g.cellUnloaded;
 		if (auto from = clean ? g.cell : world::LoadedCellBeside(cell))
 			Register(player, from);
 		MoveTo(a_spot);

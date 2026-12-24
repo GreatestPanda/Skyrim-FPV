@@ -66,12 +66,16 @@ namespace sf
 		// --- Camera ---
 		bool rollView{ true };               // lean the picture with the drone
 		bool showSticks{ true };             // stick positions on screen while flying
+		double fieldOfView{ 0.0 };           // while flying, in degrees; 0 = the game's own
 	};
 
 	Config& GetConfig();
 	// Loads the INI at the given path, relative to the game's folder. Missing keys keep their defaults and
 	// numbers that make no sense are pulled back into range.
 	void LoadConfig(const std::string& a_ini);
+
+	// Writes one line of the INI, for a setting changed in the game. The comments and everything else stay.
+	void SaveSetting(const std::string& a_section, const std::string& a_key, const std::string& a_value);
 
 	// Writes the wizard's result to SkyrimFPV_Calibration.ini, which updates never touch, and uses it.
 	void SaveCalibration(const AxisMap& a_roll, const AxisMap& a_pitch, const AxisMap& a_yaw, const AxisMap& a_throttle,

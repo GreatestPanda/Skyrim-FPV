@@ -17,7 +17,7 @@ namespace sf
 		constexpr double kNothingMoves = 10.0;   // told to push the throttle up, but it's up already
 		constexpr double kGiveUp = 90.0;         // nobody there
 		constexpr double kFullTravel = 1.2;      // the throttle runs end to end, so about 2
-		constexpr double kCentred = 0.35;        // the other sticks rest near 0
+		constexpr double kCentered = 0.35;        // the other sticks rest near 0
 		constexpr int kMaxRestarts = 2;          // then take what the radio gives
 		constexpr const char* kNotDown = "The throttle wasn't down. ";
 	}
@@ -50,7 +50,7 @@ namespace sf
 												 "Trigger is axis " + std::to_string(_found)) +
 				       ". Flip it back OFF";
 			default:
-				return "Got it. Let the stick return to CENTRE";
+				return "Got it. Let the stick return to CENTER";
 			}
 		}
 		switch (_step) {
@@ -94,8 +94,8 @@ namespace sf
 		if (_restarts < kMaxRestarts) {
 			if (_step == kThrottle && std::fabs(_peak - rest) < kFullTravel)
 				return StartOver(kNotDown);
-			if (_step != kThrottle && std::fabs(rest) > kCentred)
-				return StartOver("A stick wasn't centred. ");
+			if (_step != kThrottle && std::fabs(rest) > kCentered)
+				return StartOver("A stick wasn't centered. ");
 		}
 		AxisMap m{};
 		m.index = _found;
