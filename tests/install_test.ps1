@@ -38,7 +38,7 @@ function Skse {   # with SKSE and Address Library
 
 New-Item -ItemType Directory "$T/www" | Out-Null
 New-Release 'one' { param($ini) $ini }
-New-Release 'two' { param($ini) $ini -replace '(?m)^BlasterFireRate = 4', 'BlasterFireRate = 6' -replace '(?m)^CameraUptiltDeg = 25', 'CameraUptiltDeg = 30' }
+New-Release 'two' { param($ini) $ini -replace '(?m)^BlasterFireRate = [\d.]+', 'BlasterFireRate = 6' -replace '(?m)^CameraUptiltDeg = [\d.]+', 'CameraUptiltDeg = 30' }
 [IO.File]::WriteAllBytes("$T/www/bad.zip", [IO.File]::ReadAllBytes("$T/www/one.zip")[0..700])
 $python = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
 $server = Start-Process $python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', "`"$T/www`"" -PassThru
@@ -53,7 +53,7 @@ Check 'settings are what ships' ((Get-Content "$P/SkyrimFPV.ini" -Raw).Replace("
 Check 'plugin enabled in a new Plugins.txt' ([IO.File]::ReadAllText($A) -ceq "*SkyrimFPV.esp`r`n")
 Check 'nothing half-written left' (-not (Get-ChildItem -Recurse "$T/pc" -Filter *.new))
 Set-Content "$P/SkyrimFPV_Calibration.ini" 'Done=1'
-$ini = (Get-Content "$P/SkyrimFPV.ini" -Raw) -replace 'RollRcRate = 1.0', 'RollRcRate=1.35 ; mine' -replace 'BlasterFireRate = 4', 'BlasterFireRate = 9'
+$ini = (Get-Content "$P/SkyrimFPV.ini" -Raw) -replace '(?m)^RollRcRate = [\d.]+', 'RollRcRate=1.35 ; mine' -replace '(?m)^BlasterFireRate = [\d.]+', 'BlasterFireRate = 9'
 [IO.File]::WriteAllText("$P/SkyrimFPV.ini", $ini + "Extra = 1`r`n")
 $env:SF_URL = "$Url/two.zip"; Run
 $now = Get-Content "$P/SkyrimFPV.ini" -Raw
