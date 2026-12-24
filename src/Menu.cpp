@@ -271,8 +271,8 @@ namespace sf::menu
 		void OnStick(float a_x, float a_y)
 		{
 			constexpr float kFar = 0.55f, kBack = 0.35f;
-			const float far = std::max(std::fabs(a_x), std::fabs(a_y));
-			if (far < (g.stick ? kBack : kFar)) {
+			const float pushed = std::max(std::fabs(a_x), std::fabs(a_y));
+			if (pushed < (g.stick ? kBack : kFar)) {
 				g.stick.reset();
 				return;
 			}
