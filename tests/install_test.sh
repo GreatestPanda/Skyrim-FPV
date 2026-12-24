@@ -107,6 +107,27 @@ for n in $(seq 200 97 $((size - 8))); do
 	[ -e "$D/SkyrimFPV.esp" ] && touched=1
 done
 check "cut off at $(( (size-208)/97 )) different places: nothing happens" '[ $touched = 0 ]'
+# ---- the last crash ----
+deck
+skse
+K="$SD/steamapps/compatdata/489830/pfx/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE"
+mkdir -p "$K"
+day="$(date -d '-10 minutes' '+%Y-%m-%d')"
+now="$(date -d '-10 minutes' '+%H:%M:%S')"
+printf '[%s] abc1234: access violation (C0000005) at nvwgf2umx.dll+1 reading 8\r\n  after 1 min 2 s | thread 9 | the mod was doing: nothing | memory: game 4.0 GB, 5.0 of 14.0 GB left\r\n  called from: nvwgf2umx.dll+1\r\n  registers: rax=0\r\n[%s %s] abc1234: access violation (C0000005) at SkyrimSE.exe+757111 reading 0\r\n  after 21 min 5 s | thread 8 (the game'"'"'s) | the mod was doing: landing | memory: game 5.0 GB, 3.0 of 14.0 GB left\r\n  called from: SkyrimSE.exe+757111 < SkyrimFPV.dll+1200\r\n  registers: rax=0 rcx=7FF612345678(SkyrimSE.exe+1A2B3C) rdx=5\r\n[%s %s] abc1234: THE GAME ENDED HERE. access violation (C0000005) at SkyrimSE.exe+757111 reading 0\r\n  after 21 min 5 s | thread 8 (the game'"'"'s) | the mod was doing: landing | memory: game 5.0 GB, 3.0 of 14.0 GB left\r\n' "$day 00:00:01" "$day" "$now" "$day" "$now" > "$K/SkyrimFPV.crash.log"
+printf '[00:00:01.000] [info] started again\r\n' > "$K/SkyrimFPV.log"
+printf '[%s.100] [info] Landing: flight ended\r\n' "$now" > "$K/SkyrimFPV.previous.log"
+run
+check "a crash is shown after the install" '[ $code = 0 ] && grep -q "Skyrim crashed $day $now" "$T/out.txt" && grep -q "THE GAME ENDED HERE. access violation (C0000005) at S+757111" "$T/out.txt"'
+check "...with who called whom, and what the registers point to" 'grep -q "called from: S+757111 < FPV+1200" "$T/out.txt" && grep -q "registers: rcx=7FF612345678(S+1A2B3C)$" <(tr -d "\r" < "$T/out.txt")'
+check "...and the flight log of that session" 'grep -q "Landing: flight ended" "$T/out.txt" && ! grep -q "started again" "$T/out.txt"'
+sed -i "s/$day/2020-01-01/" "$K/SkyrimFPV.crash.log"
+run
+check "an old crash isn't" '[ $code = 0 ] && ! grep -q "Skyrim crashed" "$T/out.txt"'
+echo nonsense > "$K/SkyrimFPV.crash.log"
+run
+check "a broken file does no harm" '[ $code = 0 ] && ! grep -qi "traceback" "$T/out.txt"'
+
 echo
 if [ $fails = 0 ]; then echo "ALL PASSED"; else
 	echo "$fails FAILED. The last run said:"

@@ -222,6 +222,51 @@ uninstall() {
 	ok "Skyrim FPV is gone. SKSE and Address Library are still there for your other mods."
 }
 
+# If the game crashed lately: where, and what the drone was doing. Short enough for a photo.
+last_crash() {
+	python3 - "$PREFIX/drive_c/users/steamuser/Documents/My Games/Skyrim Special Edition/SKSE" <<'PY' || true
+import os, re, sys, time
+
+folder = sys.argv[1]
+
+def read(name):
+    try:
+        with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def short(line):
+    line = line.replace("SkyrimSE.exe+", "S+").replace("SkyrimFPV.dll+", "FPV+")
+    if line.startswith("  registers:"):  # only those that say what they point to
+        line = "  registers: " + " ".join(re.findall(r"\w+=\w+\([^)]*\)", line))
+    return line
+
+crash = read("SkyrimFPV.crash.log")
+starts = [i for i, line in enumerate(crash) if line.startswith("[")] + [len(crash)]
+reports = [crash[a:b] for a, b in zip(starts, starts[1:])]
+ends = [i for i, report in enumerate(reports) if "THE GAME ENDED HERE" in report[0]]
+when = lambda line: time.mktime(time.strptime(line[1:20], "%Y-%m-%d %H:%M:%S"))
+if not ends or time.time() - when(reports[ends[-1]][0]) > 3 * 86400:
+    sys.exit()
+last = ends[-1]
+report = reports[last]
+if len(report) < 3 and last > 0:  # who called whom stands in the one before
+    report = report + reports[last - 1][:1] + reports[last - 1][2:]
+print("\n" + "-" * 20 + " Skyrim crashed " + reports[last][0][1:20] + ". A photo of this helps to fix it: " + "-" * 20)
+print("\n".join(short(line) for line in report))
+# The flight log of that session: the game keeps this one and the one before
+ended = reports[last][0][12:20]
+for name in ("SkyrimFPV.log", "SkyrimFPV.previous.log"):
+    lines = read(name)
+    seconds = lambda text: sum(int(n) * m for n, m in zip(re.findall(r"\d+", text)[:3], (3600, 60, 1)))
+    timed = [line for line in lines if re.match(r"\[\d\d:\d\d:\d\d", line)]
+    if timed and -2 <= seconds(ended) - seconds(timed[-1]) < 120:
+        print("  " + "\n  ".join(line[:200] for line in timed[-7:]))
+        break
+PY
+}
+
 main() {
 	MISSING=0
 	command -v python3 >/dev/null || die "python3 is needed and wasn't found."
@@ -245,6 +290,7 @@ main() {
 	else
 		say "Skyrim FPV is installed. Finish the steps marked ! above, then run this again."
 	fi
+	last_crash
 }
 
 main "$@"
