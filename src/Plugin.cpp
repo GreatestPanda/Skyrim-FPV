@@ -6,6 +6,7 @@
 #include "Hooks.h"
 #include "Input.h"
 #include "Overlay.h"
+#include "Portal.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -72,15 +73,16 @@ namespace
 	}
 
 	// "Skyrim.esm|0x07A82B" from the INI
-	RE::SpellItem* FindSpell(const std::string& a_setting, const char* a_consequence)
+	template <class T>
+	T* Find(const std::string& a_setting, const char* a_consequence)
 	{
 		const auto bar = a_setting.find('|');
 		const auto id = bar == std::string::npos ? 0ul : std::strtoul(a_setting.c_str() + bar + 1, nullptr, 16);
 		auto data = RE::TESDataHandler::GetSingleton();
-		auto spell = data && id ? data->LookupForm<RE::SpellItem>(static_cast<RE::FormID>(id & 0x00FFFFFF), a_setting.substr(0, bar)) : nullptr;
-		if (!spell)
-			SKSE::log::error("Spell '{}' from SkyrimFPV.ini not found: {}", a_setting, a_consequence);
-		return spell;
+		auto form = data && id ? data->LookupForm<T>(static_cast<RE::FormID>(id & 0x00FFFFFF), a_setting.substr(0, bar)) : nullptr;
+		if (!form)
+			SKSE::log::error("'{}' from SkyrimFPV.ini not found: {}", a_setting, a_consequence);
+		return form;
 	}
 
 	class SpellCastSink : public RE::BSTEventSink<RE::TESSpellCastEvent>
@@ -135,8 +137,10 @@ namespace
 
 		const auto& cfg = sf::GetConfig();
 		sf::blaster::SetOwnSpells(std::move(own));
-		sf::blaster::SetFallback(FindSpell(cfg.blasterFallbackSpell, "the Blaster has nothing to fall back to"));
-		sf::drone::SetPayload(FindSpell(cfg.kamikazeSpell, "the Kamikaze won't explode"));
+		sf::blaster::SetFallback(Find<RE::SpellItem>(cfg.blasterFallbackSpell, "the Blaster has nothing to fall back to"));
+		sf::drone::SetPayload(Find<RE::SpellItem>(cfg.kamikazeSpell, "the Kamikaze won't explode"));
+		if (cfg.landingEffect != "none")
+			sf::portal::SetEffect(Find<RE::TESObjectACTI>(cfg.landingEffect, "Teleport lands without its portal"));
 
 		sf::hooks::Install();
 		if (auto window = RE::BSGraphics::Renderer::GetCurrentRenderWindow(); window && window->swapChain)

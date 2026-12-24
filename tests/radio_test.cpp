@@ -208,7 +208,7 @@ int main()
 		CHECK(state == Calibration::State::kGivenUp && t < 100, "gives up after %.0f s without anyone", t);
 	}
 
-	// What Riley's radio did: DirectInput says "all centred" until the first packet. That used to look like
+	// What one real radio did: DirectInput says "all centred" until the first packet. That used to look like
 	// half throttle and a trigger that was off, which armed a Kamikaze whose switch had been left on.
 	{
 		FakeRadio radio;

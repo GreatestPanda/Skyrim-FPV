@@ -36,7 +36,7 @@ jobs:
         run: |
           g++ -std=c++23 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Wno-unused-parameter \
             -include tests/fakegame/Clock.h -Itests/fakegame -Isrc -Itests tests/game_test.cpp \
-            src/{Blaster,Calibration,Caster,Drone,FlightModel,Hooks,View,World}.cpp -o game_test
+            src/{Blaster,Calibration,Caster,Drone,FlightModel,Hooks,Portal,View,World}.cpp -o game_test
           ./game_test
           ./game_test --own-view
 

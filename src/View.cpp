@@ -32,6 +32,7 @@ namespace sf::view
 			Pose pose{};
 			double settling{ 0 };   // seconds left to watch that the right body stays visible
 			double recovering{ 0 };  // seconds left to get the normal view back after Drop()
+			bool unseen{ false };    // both bodies hidden after a landing, until they step out of the portal
 			clock::time_point grabbed{};
 		} g;
 
@@ -129,6 +130,15 @@ namespace sf::view
 			return most;
 		}
 
+		// Out of the portal: the right body appears.
+		void Appear(const RE::PlayerCamera* a_cam, const RE::PlayerCharacter* a_player)
+		{
+			g.unseen = false;
+			SetBodies(a_player, g.fromFirstPerson ? Hidden{ true, false } : Hidden{ false, true });
+			ShowRightBody(a_cam, a_player);
+			g.settling = 0.5;
+		}
+
 		Vec3 Forward() { return g.pose.look.Rotate({ 0, 1, 0 }); }
 		// The drone's view, or the same with a level horizon if the lean is switched off.
 		Quat Look() { return GetConfig().rollView ? g.pose.look : LookAlong(Forward()); }
@@ -150,6 +160,8 @@ namespace sf::view
 		auto player = RE::PlayerCharacter::GetSingleton();
 		if (!cam || !player)
 			return false;
+		if (g.unseen)
+			Appear(cam, player);  // cast again before they were even out: what's hidden now is our doing
 		g = {};
 		g.fromFirstPerson = InState(cam, RE::CameraState::kFirstPerson);
 		if (g.fromFirstPerson || InState(cam, RE::CameraState::kThirdPerson))
@@ -174,6 +186,10 @@ namespace sf::view
 	void SetPose(const Pose& a_pose) { g.pose = a_pose; }
 
 	const Pose& Home() { return g.home; }
+
+	bool FirstPerson() { return g.fromFirstPerson; }
+
+	void Forget() { g.unseen = false; }
 
 	void Hold()
 	{
@@ -216,9 +232,9 @@ namespace sf::view
 			SetBodies(player, g.hidden);
 	}
 
-	void Idle(double a_dt)
+	void Idle(double a_dt, bool a_unseen)
 	{
-		if (g.recovering <= 0.0 && g.settling <= 0.0)
+		if (g.recovering <= 0.0 && g.settling <= 0.0 && !g.unseen && !a_unseen)
 			return;
 		auto cam = RE::PlayerCamera::GetSingleton();
 		auto player = RE::PlayerCharacter::GetSingleton();
@@ -234,6 +250,13 @@ namespace sf::view
 			}
 			return;
 		}
+		if (a_unseen) {
+			g.unseen = true;
+			SetBodies(player, { true, true });
+			return;
+		}
+		if (g.unseen)
+			Appear(cam, player);
 		g.settling -= a_dt;
 		ShowRightBody(cam, player);
 	}

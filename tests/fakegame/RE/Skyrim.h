@@ -173,6 +173,7 @@ namespace RE
 		template <class T> T* As() { return dynamic_cast<T*>(this); }
 	};
 	class TESWorldSpace : public TESForm {};
+	class TESBoundObject : public TESForm {};
 
 	// ---------------- physics ----------------
 	enum class COL_LAYER { kUnidentified, kStatic, kAnimStatic, kTransparent, kClutter, kTrees, kProps, kWater, kTerrain, kGround, kDebrisLarge, kBiped,
@@ -303,6 +304,7 @@ namespace RE
 			bool HasType(ExtraDataType) const { return primitive; }
 		} extraList;
 		NiAVObject model;
+		bool has3D{ true }, disabled{ false }, deleted{ false };
 		TESForm* GetBaseObject() const { return nullptr; }
 		NiPoint3 GetPosition() const { return data.location; }
 		float GetAngleZ() const { return data.angle.z; }
@@ -310,8 +312,35 @@ namespace RE
 		TESWorldSpace* GetWorldspace() const { return parentCell ? parentCell->space : nullptr; }
 		void SetParentCell(TESObjectCELL* a_cell);
 		void SetPosition(const NiPoint3& a_at, bool);
-		NiAVObject* Get3D() const { return const_cast<NiAVObject*>(&model); }
+		NiAVObject* Get3D() const { return has3D ? const_cast<NiAVObject*>(&model) : nullptr; }
 		ObjectRefHandle CreateRefHandle() { return { this }; }
+		void Disable() { disabled = true; }
+		void SetDelete(bool a_set) { deleted = a_set; }
+		bool IsDeleted() const { return deleted; }
+	};
+	class BGSPrimitive;
+	class TESDataHandler
+	{
+	public:
+		static TESDataHandler* GetSingleton()
+		{
+			static TESDataHandler data;
+			return &data;
+		}
+		static inline std::vector<std::unique_ptr<TESObjectREFR>> placed;
+		static inline bool slowModels{ false };
+		ObjectRefHandle CreateReferenceAtLocation(TESBoundObject*, const NiPoint3& a_at, const NiPoint3& a_angle, TESObjectCELL* a_cell, TESWorldSpace*, TESObjectREFR*,
+			BGSPrimitive*, const ObjectRefHandle&, bool, bool)
+		{
+			if (!a_cell || a_cell->alive != TESObjectCELL::kAlive || (!a_cell->interior && a_cell->cellState.get() == TESObjectCELL::CellState::kUnloaded))
+				throw fake::Crash("something was placed in a cell that isn't there");
+			placed.push_back(std::make_unique<TESObjectREFR>());
+			auto& ref = *placed.back();
+			ref.data = { a_angle, a_at };
+			ref.parentCell = a_cell;
+			ref.has3D = !slowModels;
+			return { &ref };
+		}
 	};
 	enum class ActorValue { kHealth };
 	class ActorValueOwner
@@ -579,13 +608,45 @@ namespace RE
 		bool ForceFirstPerson();
 		bool ForceThirdPerson();
 	};
-	inline fake::Table VTABLE_FreeCameraState[1], VTABLE_FirstPersonState[1], VTABLE_ThirdPersonState[1], VTABLE_PlayerCharacter[1];
+	inline fake::Table VTABLE_FreeCameraState[1], VTABLE_FirstPersonState[1], VTABLE_ThirdPersonState[1], VTABLE_PlayerCharacter[1], VTABLE_MainMenu[1];
 
 	// ---------------- interface ----------------
-	struct LoadingMenu
+	template <char... Name>
+	struct Named
 	{
-		static constexpr std::string_view MENU_NAME = "Loading Menu";
+		static constexpr char text[]{ Name..., 0 };
+		static constexpr std::string_view MENU_NAME{ text, sizeof...(Name) };
 	};
+	using LoadingMenu = Named<'L', 'o', 'a', 'd'>;
+	using MessageBoxMenu = Named<'B', 'o', 'x'>;
+	using Console = Named<'C', 'o', 'n'>;
+	using CreditsMenu = Named<'C', 'r', 'e'>;
+	using CreationClubMenu = Named<'C', 'C'>;
+	using ModManagerMenu = Named<'M', 'o', 'd'>;
+	using MarketplaceMenu = Named<'M', 'a', 'r'>;
+	using JournalMenu = Named<'J', 'o', 'u'>;
+	struct GFxValue
+	{
+		const char* text{ nullptr };
+		bool IsString() const { return text != nullptr; }
+		const char* GetString() const { return text; }
+	};
+	struct GFxMovieView
+	{
+		std::map<std::string, const char*> variables;
+		bool GetVariable(GFxValue* a_out, const char* a_path) const
+		{
+			const auto found = variables.find(a_path);
+			if (found != variables.end())
+				a_out->text = found->second;
+			return found != variables.end();
+		}
+	};
+	struct IMenu
+	{
+		NiPointer<GFxMovieView> uiMovie;
+	};
+	struct MainMenu : IMenu {};
 	class UI
 	{
 	public:
@@ -595,8 +656,9 @@ namespace RE
 			return &ui;
 		}
 		bool paused{ false }, loading{ false };
+		std::set<std::string_view> open;
 		bool GameIsPaused() { return paused; }
-		bool IsMenuOpen(std::string_view) { return loading; }
+		bool IsMenuOpen(std::string_view a_name) { return a_name == LoadingMenu::MENU_NAME ? loading : open.contains(a_name); }
 	};
 	struct SendHUDMessage
 	{

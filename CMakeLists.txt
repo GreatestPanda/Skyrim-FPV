@@ -31,6 +31,7 @@ add_commonlibsse_plugin(
 		src/Input.cpp
 		src/Overlay.cpp
 		src/Plugin.cpp
+		src/Portal.cpp
 		src/View.cpp
 		src/World.cpp
 )

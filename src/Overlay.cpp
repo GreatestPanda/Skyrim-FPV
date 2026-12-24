@@ -40,6 +40,9 @@ namespace sf::overlay
 		std::mutex g_lock;
 		Gauge g_gauge{};
 		std::chrono::steady_clock::time_point g_gaugeSet{};
+		std::chrono::steady_clock::time_point g_titleSet{};
+		float g_titleTime{ 0.0f };  // s since the title screen came up
+		float g_titleShown{ 0.0f };  // how solid the logo is right now
 
 		struct Style
 		{
@@ -56,6 +59,16 @@ namespace sf::overlay
 		constexpr ImU32 kFrame = IM_COL32(210, 210, 200, 190);
 		constexpr ImU32 kText = IM_COL32(235, 235, 225, 235);
 		constexpr ImU32 kShadow = IM_COL32(0, 0, 0, 200);
+
+		ImU32 Faded(ImU32 a_colour, float a_by)
+		{
+			const auto alpha = static_cast<ImU32>(static_cast<float>(a_colour >> IM_COL32_A_SHIFT) * std::clamp(a_by, 0.0f, 1.0f));
+			return (a_colour & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
+		}
+
+		// Skyrim lays its own display out for 1280x720 and scales it to fit, 70 units in from the sides.
+		float GameScale(float W, float H) { return std::min(W / 1280.0f, H / 720.0f); }
+		constexpr float kGameMargin = 70.0f;
 
 		// Skyrim-style bar: a long hexagon with pointed ends.
 		void BarShape(ImDrawList* dl, float cx, float cy, float halfW, float h, ImU32 col, bool filled, float thickness = 1.0f)
@@ -83,14 +96,19 @@ namespace sf::overlay
 			ShadowedText(dl, font, size, { std::floor(cx - sz.x * 0.5f), std::floor(y) }, col, text);
 		}
 
-		// Capitals with some air between them, like Skyrim's own titles.
-		void CenteredTitle(ImDrawList* dl, ImFont* font, float size, float cx, float y, ImU32 col, const char* text)
+		// Up to a_right.
+		void RightText(ImDrawList* dl, ImFont* font, float size, float right, float y, ImU32 col, const char* text)
+		{
+			ShadowedText(dl, font, size, { std::floor(right - font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x), std::floor(y) }, col, text);
+		}
+
+		// Up to a_right as well: capitals with some air between them, like Skyrim's own titles.
+		void RightTitle(ImDrawList* dl, ImFont* font, float size, float right, float y, ImU32 col, const char* text)
 		{
 			const float gap = size * 0.12f;
-			float width = -gap;
+			float x = right + gap;
 			for (const char* c = text; *c; ++c)
-				width += font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
-			float x = cx - width * 0.5f;
+				x -= font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
 			for (const char* c = text; *c; ++c) {
 				ShadowedText(dl, font, size, { x, std::floor(y) }, col, c, c + 1);
 				x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, c, c + 1).x + gap;
@@ -103,80 +121,57 @@ namespace sf::overlay
 			return !a_text.empty() && std::ranges::none_of(a_text, [](char c) { return static_cast<unsigned char>(c) > 0xC3; });
 		}
 
-		// Distance meter: fills from the centre as the drone gets further away; pulses red near its limit.
-		void DrawRange(const Gauge& g, const Style& st, ImDrawList* dl, ImFont* font, float cx, float cy, float halfW, float barH,
-			float nameSize, float scale, float timeSec)
-		{
-			const float frac = std::clamp(g.distance / g.range, 0.0f, 1.0f);
-			const bool nearLimit = frac > 0.85f;
-			const int alpha = nearLimit ? static_cast<int>(150.0f + 90.0f * std::sin(timeSec * 10.0f)) : 235;
-			const ImU32 fill = nearLimit ? IM_COL32(225, 50, 40, alpha) : st.fill;
-
-			CenteredTitle(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 6.0f * scale, kText, st.title);
-			BarShape(dl, cx, cy, halfW, barH, kBack, true);
-			BarShape(dl, cx, cy, std::max(barH, halfW * frac) - 1.0f, barH - 3.0f * scale, fill, true);
-			BarShape(dl, cx, cy, halfW, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
-
-			char line[64];
-			std::snprintf(line, sizeof(line), "%.0f / %.0f m", g.distance, g.range);
-			const float subSize = std::max(13.0f, 19.0f * scale);
-			const float y = cy + barH * 0.5f + 5.0f * scale;
-			CenteredText(dl, font, subSize, cx, y, kText, line);
-			if (CanShow(g.weapon))
-				CenteredText(dl, font, subSize, cx, y + subSize + 3.0f * scale, g.firing ? st.fillHi : kFrame, g.weapon.c_str());
-		}
-
+		// The spell's name, with the distance or the time left below it. At the right edge, under the corner where
+		// Skyrim names the place you're in: the middle belongs to the compass and the enemy's health, the left to
+		// its messages, the bottom to the player's own bars.
 		void DrawGauge(const Gauge& g, float W, float H, float timeSec)
 		{
 			const Style& st = kStyles[std::clamp(g.kind, 0, 2)];
-			const ImU32 kFill = st.fill;
-			const ImU32 kFillHi = st.fillHi;
 			auto* dl = ImGui::GetForegroundDrawList();
 			auto* font = ImGui::GetFont();
 			const float scale = H / 1080.0f;
-
-			// Same place Skyrim shows an enemy's health: centred, just under the compass.
-			const float cx = W * 0.5f;
-			const float cy = H * 0.115f;
-			const float halfW = W * 0.16f;
-			const float barH = std::max(6.0f, 11.0f * scale);
-
+			const float right = W - kGameMargin * GameScale(W, H);
 			const float nameSize = std::max(14.0f, 24.0f * scale);
-			if (g.range > 0.0f) {
-				DrawRange(g, st, dl, font, cx, cy, halfW, barH, nameSize, scale, timeSec);
-				return;
+			float y = 118.0f * GameScale(W, H);
+			RightTitle(dl, font, nameSize, right, y, kText, st.title);
+			const bool ranged = g.range > 0.0f;
+			if (!ranged && !g.showTimer)
+				return;  // nothing to measure
+
+			char value[32], limit[32] = "";
+			float full = std::clamp(g.fraction, 0.0f, 1.0f);
+			ImU32 fill = st.fill;
+			if (ranged) {
+				std::snprintf(value, sizeof(value), "%.0f", g.distance);
+				std::snprintf(limit, sizeof(limit), " / %.0f m", g.range);
+				full = std::clamp(g.distance / g.range, 0.0f, 1.0f);
+				if (full > 0.85f)  // nearly out of range
+					fill = IM_COL32(225, 50, 40, static_cast<int>(150.0f + 90.0f * std::sin(timeSec * 10.0f)));
+			} else {
+				const int s = static_cast<int>(std::ceil(std::max(0.0f, g.secondsLeft)));
+				std::snprintf(value, sizeof(value), "%d:%02d", s / 60, s % 60);
+				if (g.secondsLeft < 20.0f)
+					fill = Faded(fill, 0.775f + 0.225f * std::sin(timeSec * 6.0f));
 			}
-			if (!g.showTimer) {
-				// Unlimited flight: just the spell's name under the compass.
-				CenteredTitle(dl, font, nameSize, cx, cy - nameSize * 0.5f, kText, st.title);
-				return;
+
+			// A small label, a big value.
+			const float bigSize = std::max(26.0f, 46.0f * scale), smallSize = std::max(13.0f, 19.0f * scale);
+			y += nameSize;
+			const float limitWidth = font->CalcTextSizeA(smallSize, FLT_MAX, 0.0f, limit).x;
+			RightText(dl, font, bigSize, right - limitWidth, y, kText, value);
+			RightText(dl, font, smallSize, right, y + (bigSize - smallSize) * (logo::kAscent / logo::kFontHeight), kText, limit);
+
+			const float width = 190.0f * GameScale(W, H), left = right - width;
+			const float barH = std::max(6.0f, 11.0f * scale);
+			y += bigSize + barH * 0.5f;
+			BarShape(dl, right - width * 0.5f, y, width * 0.5f, barH, kBack, true);
+			if (full > 0.0f) {
+				const float half = std::max(barH, width * 0.5f * full);
+				BarShape(dl, left + half, y, half - 1.0f, barH - 3.0f * scale, fill, true);
 			}
-
-			float pulse = 1.0f;
-			if (g.secondsLeft < 20.0f)
-				pulse = 0.55f + 0.45f * (0.5f + 0.5f * std::sin(timeSec * 6.0f));
-
-			BarShape(dl, cx, cy, halfW, barH, kBack, true);
-			const float frac = std::clamp(g.fraction, 0.0f, 1.0f);
-			if (frac > 0.0f) {
-				const float fillHalf = std::max(barH, halfW * frac);  // drains toward the centre
-				auto a = [&](ImU32 c) {
-					const auto alpha = static_cast<int>(((c >> IM_COL32_A_SHIFT) & 0xFF) * pulse);
-					return (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(alpha) << IM_COL32_A_SHIFT);
-				};
-				BarShape(dl, cx, cy, fillHalf - 1.0f, barH - 3.0f * scale, a(kFill), true);
-				dl->AddLine({ cx - fillHalf + barH * 0.5f, cy - barH * 0.25f }, { cx + fillHalf - barH * 0.5f, cy - barH * 0.25f },
-					a(kFillHi), std::max(1.0f, 1.5f * scale));
-			}
-			BarShape(dl, cx, cy, halfW, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
-
-			CenteredTitle(dl, font, nameSize, cx, cy - barH * 0.5f - nameSize - 6.0f * scale, kText, st.title);
-
-			char line[64];
-			const int s = static_cast<int>(std::ceil(std::max(0.0f, g.secondsLeft)));
-			std::snprintf(line, sizeof(line), "%d:%02d", s / 60, s % 60);
-			const float subSize = std::max(13.0f, 19.0f * scale);
-			CenteredText(dl, font, subSize, cx, cy + barH * 0.5f + 5.0f * scale, kText, line);
+			BarShape(dl, right - width * 0.5f, y, width * 0.5f, barH, kFrame, false, std::max(1.0f, 1.2f * scale));
+			if (CanShow(g.weapon))
+				RightText(dl, font, smallSize, right, y + barH * 0.5f + 5.0f * scale, g.firing ? st.fillHi : kFrame, g.weapon.c_str());
 		}
 
 		// One stick gimbal: a square with centre cross-hairs and a dot where the stick is.
@@ -256,6 +251,90 @@ namespace sf::overlay
 				ImGui::GetForegroundDrawList()->AddRectFilled({ 0, 0 }, { W, H }, IM_COL32(0, 0, 0, static_cast<int>(255.0f * g_veil)));
 		}
 
+		// ---------------- the title screen ----------------
+
+		// How far down the eye's lid is: -1 at the top of the eye, 1 at the bottom, shut.
+		constexpr float kLidAtRest = -0.263f, kLidShut = 1.0f;
+
+		// Shut while the logo fades in, then it opens, and from then on it blinks now and again.
+		float Lid(float a_time)
+		{
+			constexpr float kWake = 0.8f, kEvery = 7.0f, kDown = 0.4f, kDark = 0.1f, kUp = 0.4f;
+			const auto ease = [](float t) { return t = std::clamp(t, 0.0f, 1.0f), t * t * (3.0f - 2.0f * t); };
+			const float since = std::fmod(a_time - kWake, kEvery);
+			const float shut = a_time < kWake ? 1.0f :
+				since < kUp ? 1.0f - ease(since / kUp) : ease((since - (kEvery - kDown - kDark)) / kDown);
+			return kLidAtRest + (kLidShut - kLidAtRest) * shut;
+		}
+
+		// The eye that is the "o" in the logo, as assets/with-slowblink.svg has it: an amber disc with a slit for a
+		// pupil, and a lid that banks ten degrees.
+		void DrawEye(ImDrawList* dl, ImVec2 at, float radius, float lid, float solid)
+		{
+			constexpr ImU32 kBone = IM_COL32(240, 236, 228, 255), kIris = IM_COL32(255, 179, 26, 255), kCarbon = IM_COL32(13, 14, 16, 255);
+			constexpr int kSteps = 24;
+			constexpr float kPi = 3.14159265f, kBank = kPi / 18.0f, kBulge = 0.06f;
+			if (lid >= 0.995f) {
+				dl->AddCircleFilled(at, radius, Faded(kBone, solid));
+				return;
+			}
+			const auto part = [](int i) { return static_cast<float>(i) / kSteps; };
+			// x along the lid's edge, y down across it, both in eye radiuses
+			const auto point = [&](float x, float y) {
+				return ImVec2{ at.x + radius * (std::cos(kBank) * x + std::sin(kBank) * y), at.y + radius * (std::cos(kBank) * y - std::sin(kBank) * x) };
+			};
+			const auto edge = [&](float a_lid, float t) { return point(t * std::sqrt(1.0f - a_lid * a_lid), a_lid - kBulge * (1.0f - t * t)); };
+			const auto rim = [&](float a) { return point(std::cos(a), std::sin(a)); };
+
+			// Below the lid, and a little further up than what will be seen of it
+			ImVec2 shape[2 * (kSteps + 1)];
+			int n = 0;
+			const float hidden = std::max(-0.98f, lid - 1.5f / radius), low = std::asin(hidden), high = std::asin(lid);
+			for (int i = 0; i <= kSteps; ++i)
+				shape[n++] = edge(hidden, 2.0f * part(i) - 1.0f);
+			for (int i = 1; i < kSteps; ++i)
+				shape[n++] = rim(low + (kPi - 2.0f * low) * part(i));
+			dl->AddConvexPolyFilled(shape, n, Faded(kIris, solid));
+
+			// The pupil: two curves from under the lid down to a point
+			const auto curve = [&](const ImVec2 (&c)[4], int a_first) {
+				for (int i = a_first; i <= kSteps; ++i) {
+					const float t = part(i), u = 1.0f - t;
+					const float k[4] = { u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t };
+					ImVec2 p = at;
+					for (int j = 0; j < 4; ++j)
+						p.x += radius * k[j] * c[j].x, p.y += radius * k[j] * c[j].y;
+					shape[n++] = p;
+				}
+			};
+			n = 0;
+			curve({ { 0.1099f, -0.6847f }, { 0.3556f, -0.2022f }, { 0.2536f, 0.4170f }, { 0.0f, 0.86f } }, 0);
+			curve({ { 0.0f, 0.86f }, { -0.3290f, 0.4269f }, { -0.3020f, -0.1746f }, { -0.1023f, -0.6521f } }, 1);
+			dl->AddConvexPolyFilled(shape, n, Faded(kCarbon, solid));
+
+			// The lid, over both
+			n = 0;
+			for (int i = 0; i <= kSteps; ++i)
+				shape[n++] = rim(kPi - high + (kPi + 2.0f * high) * part(i));
+			for (int i = 1; i < kSteps; ++i)
+				shape[n++] = edge(lid, 1.0f - 2.0f * part(i));
+			dl->AddConcavePolyFilled(shape, n, Faded(kBone, solid));
+		}
+
+		// "with slowblink", low in the middle: Skyrim's own menu is at the right, Bethesda's name at the left.
+		void DrawTitle(float W, float H, float solid)
+		{
+			auto* dl = ImGui::GetForegroundDrawList();
+			auto* font = ImGui::GetFont();
+			constexpr ImU32 kBone = IM_COL32(240, 236, 228, 255);
+			const float unit = 0.046f * std::min(H, W * 0.625f) / 729.0f;  // the height of the "l"
+			const ImVec2 at{ std::floor((W - logo::kWidth * unit) * 0.5f), std::floor(H * 0.92f) };  // where the letters stand
+			const float size = logo::kFontHeight * unit, top = std::floor(at.y - logo::kAscent * unit);
+			dl->AddText(font, size, { at.x, top }, Faded(kBone, solid), logo::kWith);
+			dl->AddText(font, size, { at.x + logo::kSlowBlinkAt * unit, top }, Faded(kBone, solid), logo::kSlowBlink);
+			DrawEye(dl, { at.x + logo::kEyeX * unit, at.y - logo::kEyeY * unit }, logo::kEyeRadius * unit, Lid(g_titleTime), solid);
+		}
+
 		void Draw(IDXGISwapChain* a_chain, const Gauge& g, float a_dt)
 		{
 			if (!g_imguiTried) {
@@ -290,6 +369,8 @@ namespace sf::overlay
 						DrawPrompt(g, io.DisplaySize.x, io.DisplaySize.y);
 					DrawWatermark(io.DisplaySize.y);
 				}
+				if (g_titleShown > 0.0f)
+					DrawTitle(io.DisplaySize.x, io.DisplaySize.y, g_titleShown);
 				ImGui::Render();
 
 				ID3D11RenderTargetView* oldRtv = nullptr;
@@ -309,17 +390,21 @@ namespace sf::overlay
 
 		HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_self, UINT a_sync, UINT a_flags)
 		{
-			constexpr float kFadeOut = 0.12f, kFadeIn = 0.3f;  // s
+			constexpr float kFadeOut = 0.12f, kFadeIn = 0.3f, kTitleIn = 0.6f, kTitleOut = 0.2f;  // s
 			const auto now = std::chrono::steady_clock::now();
 			const float dt = std::clamp(std::chrono::duration<float>(now - std::exchange(g_lastFrame, now)).count(), 0.001f, 0.1f);
 			Gauge g;
+			bool title = false;
 			{
 				std::lock_guard lk(g_lock);
 				if (now - g_gaugeSet < std::chrono::milliseconds(500))
 					g = g_gauge;
+				title = now - g_titleSet < std::chrono::milliseconds(300);
 			}
 			g_veil = g.veil ? std::min(1.0f, g_veil + dt / kFadeOut) : std::max(0.0f, g_veil - dt / kFadeIn);
-			if ((g.visible || g_veil > 0.0f) && g_device && !(a_flags & DXGI_PRESENT_TEST))
+			g_titleShown = title ? std::min(1.0f, g_titleShown + dt / kTitleIn) : std::max(0.0f, g_titleShown - dt / kTitleOut);
+			g_titleTime = g_titleShown > 0.0f ? g_titleTime + dt : 0.0f;
+			if ((g.visible || g_veil > 0.0f || g_titleShown > 0.0f) && g_device && !(a_flags & DXGI_PRESENT_TEST))
 				Draw(a_self, g, dt);
 			return g_origPresent(a_self, a_sync, a_flags);
 		}
@@ -345,5 +430,11 @@ namespace sf::overlay
 		std::lock_guard lk(g_lock);
 		g_gauge = a_gauge;
 		g_gaugeSet = std::chrono::steady_clock::now();
+	}
+
+	void ShowTitle()
+	{
+		std::lock_guard lk(g_lock);
+		g_titleSet = std::chrono::steady_clock::now();
 	}
 }

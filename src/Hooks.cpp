@@ -2,6 +2,7 @@
 
 #include "Caster.h"
 #include "Drone.h"
+#include "Overlay.h"
 #include "View.h"
 
 #include <RE/Skyrim.h>
@@ -9,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <string_view>
 #include <utility>
 
 namespace sf::hooks
@@ -122,11 +124,43 @@ namespace sf::hooks
 			static inline REL::Relocation<decltype(GetRotation)> _GetRotation;
 			static inline REL::Relocation<decltype(GetTranslation)> _GetTranslation;
 		};
+
+		// The title screen, for the logo on it.
+		struct Title
+		{
+			static void AdvanceMovie(RE::MainMenu* a_this, float a_interval, std::uint32_t a_time)
+			{
+				_AdvanceMovie(a_this, a_interval, a_time);
+				if (HasRoom(a_this))
+					overlay::ShowTitle();
+			}
+
+			// Only while it shows just its list: not under the saves, a question or another menu.
+			static bool HasRoom(const RE::IMenu* a_menu)
+			{
+				auto ui = RE::UI::GetSingleton();
+				if (!ui)
+					return false;
+				for (const auto other : { RE::LoadingMenu::MENU_NAME, RE::MessageBoxMenu::MENU_NAME, RE::Console::MENU_NAME, RE::CreditsMenu::MENU_NAME,
+						 RE::CreationClubMenu::MENU_NAME, RE::ModManagerMenu::MENU_NAME, RE::MarketplaceMenu::MENU_NAME, RE::JournalMenu::MENU_NAME }) {
+					if (ui->IsMenuOpen(other))
+						return false;
+				}
+				RE::GFxValue state;
+				if (!a_menu->uiMovie || !a_menu->uiMovie->GetVariable(&state, "_root.MenuHolder.Menu_mc.strCurrentState") || !state.IsString())
+					return true;  // another mod's title screen
+				const std::string_view now = state.GetString();
+				return now == "Main" || now == "PressStart";
+			}
+
+			static inline REL::Relocation<decltype(AdvanceMovie)> _AdvanceMovie;
+		};
 	}
 
 	void Install()
 	{
-		constexpr std::size_t kStateUpdate = 0x3, kStateRotation = 0x4, kStateTranslation = 0x5, kPlayerUpdate = 0xAD;
+		constexpr std::size_t kStateUpdate = 0x3, kStateRotation = 0x4, kStateTranslation = 0x5, kPlayerUpdate = 0xAD,
+							  kMenuAdvance = 0x5;
 		REL::Relocation<std::uintptr_t> freeView{ RE::VTABLE_FreeCameraState[0] };
 		FreeCamera::_Update = freeView.write_vfunc(kStateUpdate, FreeCamera::Update);
 		FreeCamera::_GetRotation = freeView.write_vfunc(kStateRotation, FreeCamera::GetRotation);
@@ -139,6 +173,8 @@ namespace sf::hooks
 
 		REL::Relocation<std::uintptr_t> playerTable{ RE::VTABLE_PlayerCharacter[0] };
 		Player::_Update = playerTable.write_vfunc(kPlayerUpdate, Player::Update);
+		REL::Relocation<std::uintptr_t> titleScreen{ RE::VTABLE_MainMenu[0] };
+		Title::_AdvanceMovie = titleScreen.write_vfunc(kMenuAdvance, Title::AdvanceMovie);
 		SKSE::log::info("Hooks installed");
 	}
 }

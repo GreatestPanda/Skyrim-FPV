@@ -12,6 +12,7 @@
 #include "Hooks.h"
 #include "Input.h"
 #include "Overlay.h"
+#include "Portal.h"
 #include "View.h"
 #include "check.h"
 
@@ -44,6 +45,7 @@ namespace
 	input::RawState g_lastReal;
 	int g_prepared = 0;
 	overlay::Gauge g_gauge;
+	int g_titles = 0;  // times the logo was asked for
 }
 namespace sf
 {
@@ -90,6 +92,7 @@ namespace sf
 	namespace overlay
 	{
 		void SetGauge(const Gauge& a_gauge) { g_gauge = a_gauge; }
+		void ShowTitle() { ++g_titles; }
 	}
 	namespace crash
 	{
@@ -158,6 +161,7 @@ namespace
 		int moves{ 0 }, loadingScreens{ 0 }, crossings{ 0 };
 		int outsideLoaded{ 0 };  // player updates in a cell that isn't loaded
 		int bothBodies{ 0 };     // frames in a normal view with the wrong body showing
+		double nobody{ 0 };      // s with neither showing
 		int leftBehind{ 0 };     // frames of flight with the player in another cell than the drone: distant land flickers
 		bool idleCamera{ false };
 		std::mt19937 rng{ 5 };
@@ -435,7 +439,11 @@ namespace
 				leftBehind += player.parentCell != CellOf(root.world.translate);
 			if (InNormalView() && !drone::IsActive() && player.loaded3D) {
 				const bool inFirst = camera.currentState.get() == &first;
-				bothBodies += Hidden(player.figure) != inFirst || Hidden(player.arms) == inFirst;
+				const bool none = Hidden(player.figure) && Hidden(player.arms);
+				nobody = none ? nobody + 1.0 / quirks.fps : 0.0;
+				// Nobody to see is right for a moment after a Teleport: they're still in the portal.
+				if (!none || nobody > 1.3 || RE::TESDataHandler::placed.empty())
+					bothBodies += Hidden(player.figure) != inFirst || Hidden(player.arms) == inFirst;
 			}
 		}
 	};
@@ -650,6 +658,7 @@ namespace
 	RE::BGSProjectile g_projectile;
 	RE::Effect g_effect[3];
 	RE::BGSSoundDescriptorForm g_sound;
+	RE::TESBoundObject g_portal;
 
 	void NewGame(const NiPoint3& a_at, bool a_firstPerson, const Quirks& a_quirks = {}, bool a_inside = false)
 	{
@@ -671,6 +680,8 @@ namespace
 		RE::BSSoundHandle::playing = 0;
 		RE::MagicCaster::casts.clear();
 		RE::SendHUDMessage::shown.clear();
+		RE::TESDataHandler::placed.clear();
+		RE::TESDataHandler::slowModels = false;
 		SKSE::log::lines.clear();
 		for (int i = 0; i < 30; ++i)
 			G->Frame();
@@ -781,6 +792,7 @@ int main(int argc, char** argv)
 	RE::VTABLE_FreeCameraState[0].slots[3] = reinterpret_cast<std::uintptr_t>(+[](RE::FreeCameraState*, Next&) { G->UpdateFreeView(); });
 	RE::VTABLE_FreeCameraState[0].slots[4] = reinterpret_cast<std::uintptr_t>(+[](RE::FreeCameraState*, RE::NiQuaternion& q) { G->OwnRotation(q); });
 	RE::VTABLE_FreeCameraState[0].slots[5] = reinterpret_cast<std::uintptr_t>(+[](RE::FreeCameraState* s, NiPoint3& p) { p = s->translation; });
+	RE::VTABLE_MainMenu[0].slots[5] = reinterpret_cast<std::uintptr_t>(+[](RE::MainMenu*, float, std::uint32_t) {});
 	hooks::Install();
 
 	const char* names[3] = { "FPV Teleport", "FPV Kamikaze", "FPV Blaster" };
@@ -804,6 +816,7 @@ int main(int argc, char** argv)
 	blaster::SetOwnSpells(own);
 	blaster::SetFallback(&g_iceSpike);
 	drone::SetPayload(&g_fireStorm);
+	portal::SetEffect(&g_portal);
 
 	const auto test = [&](const char* a_name, const std::function<std::string()>& a_run) {
 		std::string wrong;
@@ -874,6 +887,152 @@ int main(int argc, char** argv)
 			return !wrong.empty() ? wrong : std::format("(back in {:.2f} s)", t);
 		});
 	}
+
+	// ---------------- the summoning portal ----------------
+	using Data = RE::TESDataHandler;
+	const auto unseen = [] { return Game::Hidden(G->player.figure) && Game::Hidden(G->player.arms); };
+	// A short hop, and down. Where it struck.
+	const auto hop = [&](Pilot& a_pilot, Kind a_kind, double a_metres) {
+		Cast(a_kind);
+		const auto from = view::Position();
+		Until(60, [&] { return Flown(from) > a_metres; }, Cruise(a_pilot, 15, 0.4, 15));
+		NiPoint3 last;
+		Until(30, [&] { return !g_gauge.visible; }, [&] {
+			last = view::Position();
+			Dive(a_pilot, 0.4)();
+		});
+		Until(20, Over);
+		return last;
+	};
+	for (const bool firstPerson : { true, false })
+		for (const bool slow : { false, true })
+			test(std::format("Portal: opens where Teleport lands, and they step out of it [{} person{}]", firstPerson ? "first" : "third", slow ? ", slow to load" : "").c_str(), [&]() -> std::string {
+				NewGame(home, firstPerson);
+				Data::slowModels = slow;
+				Pilot pilot;
+				const auto last = hop(pilot, Kind::kTeleport, 60);
+				if (Data::placed.size() != 1)
+					return std::format("{} portals", Data::placed.size());
+				const auto& door = *Data::placed[0];
+				const auto stands = G->player.data.location;
+				const float ahead = firstPerson ? 60.0f : 0.0f, heading = G->player.data.angle.z;
+				const NiPoint3 there = stands + NiPoint3{ std::sin(heading), std::cos(heading), 0 } * ahead;
+				if (Apart(door.data.location, there) > 5 || door.parentCell != G->player.parentCell)
+					return "in the wrong place";
+				if (g_gauge.veil || g_gauge.visible || drone::IsActive())
+					return "they don't have control yet";
+				G->Frame();
+				if (!unseen())
+					return "the body is there before the portal";
+				const double t = Until(5, [&] { return !unseen(); });
+				if (t < 0.5 || t > 1.3)
+					return std::format("they appear after {:.2f} s", t);
+				if (door.deleted)
+					return "gone too soon";
+				if (Until(12, [&] { return door.deleted && door.disabled; }) < 0)
+					return "never cleared away";
+				const auto wrong = Wrong(last, firstPerson);
+				return !wrong.empty() ? wrong : std::format("(visible after {:.2f} s)", t);
+			});
+	test("Portal: one that clears itself away is left alone", [&]() -> std::string {
+		NewGame(home, false);
+		Pilot pilot;
+		const auto last = hop(pilot, Kind::kTeleport, 60);
+		Until(5, [] { return false; });
+		Data::placed[0]->deleted = true;
+		Until(6, [] { return false; });
+		return Data::placed[0]->disabled ? "touched after it was gone" : Wrong(last, false);
+	});
+	test("Portal: casting again before they're out of it", [&]() -> std::string {
+		for (const bool firstPerson : { true, false }) {
+			NewGame(home, firstPerson);
+			Pilot pilot, next;
+			hop(pilot, Kind::kTeleport, 60);
+			G->Frame();
+			if (!unseen())
+				return "not in it";
+			const auto stands = G->player.data.location;
+			Pilot::HandsOff();
+			hop(next, Kind::kKamikaze, 60);
+			if (const auto wrong = Wrong(stands, firstPerson); !wrong.empty())
+				return wrong;
+		}
+		return "";
+	});
+	test("Portal: loading a save before they're out of it", [&]() -> std::string {
+		for (const bool firstPerson : { true, false }) {
+			NewGame(home, firstPerson);
+			Pilot pilot;
+			hop(pilot, Kind::kTeleport, 60);
+			G->Frame();
+			drone::OnLoadStart();
+			Data::placed.clear();
+			auto& p = G->player;
+			Game::Hide(p.figure, firstPerson);  // the save brings new bodies
+			Game::Hide(p.arms, !firstPerson);
+			drone::OnLoadEnd();
+			for (int i = 0; i < 700; ++i) {
+				G->Frame();
+				if (unseen())
+					return "no body after loading";
+			}
+		}
+		return "";
+	});
+	test("Portal: not for the Kamikaze or the Blaster, nor when it's switched off", [&]() -> std::string {
+		for (const auto kind : { Kind::kKamikaze, Kind::kBlaster }) {
+			NewGame(home, true);
+			Pilot pilot;
+			hop(pilot, kind, 60);
+			if (!Data::placed.empty())
+				return "a portal at home";
+			if (const auto wrong = Wrong(home, true); !wrong.empty())
+				return wrong;
+		}
+		NewGame(home, false);
+		portal::SetEffect(nullptr);
+		Pilot pilot;
+		const auto last = hop(pilot, Kind::kTeleport, 60);
+		G->Frame();
+		const bool hidden = unseen();
+		portal::SetEffect(&g_portal);
+		return hidden || !Data::placed.empty() ? "a portal all the same" : Wrong(last, false);
+	});
+
+	// ---------------- the title screen ----------------
+	test("Title screen: the logo shows over its list, and only there", [&]() -> std::string {
+		RE::GFxMovieView movie;
+		RE::MainMenu menu;
+		menu.uiMovie = &movie;
+		auto& ui = *RE::UI::GetSingleton();
+		const auto shows = [&](const char* a_state) {
+			movie.variables.clear();
+			if (a_state)
+				movie.variables["_root.MenuHolder.Menu_mc.strCurrentState"] = a_state;
+			const int before = g_titles;
+			reinterpret_cast<void (*)(RE::MainMenu*, float, std::uint32_t)>(RE::VTABLE_MainMenu[0].slots[5])(&menu, 0.016f, 0);
+			return g_titles > before;
+		};
+		for (const auto on : { "Main", "PressStart" })
+			if (!shows(on))
+				return std::string("not on ") + on;
+		for (const auto off : { "SaveLoad", "SaveLoadConfirm", "MainConfirm", "DLC", "DeleteSaveConfirm" })
+			if (shows(off))
+				return std::string("over ") + off;
+		if (!shows(nullptr))
+			return "not on a title screen without that variable";
+		for (const auto other : { RE::MessageBoxMenu::MENU_NAME, RE::Console::MENU_NAME, RE::CreditsMenu::MENU_NAME, RE::MarketplaceMenu::MENU_NAME }) {
+			ui.open = { other };
+			if (shows("Main"))
+				return "over another menu";
+		}
+		ui.open.clear();
+		ui.loading = true;
+		const bool loading = shows("Main");
+		ui.loading = false;
+		menu.uiMovie = nullptr;
+		return loading ? "while loading" : !shows("Main") ? "not without a movie" : "";
+	});
 
 	test("Kamikaze: the trigger sets it off in the air", [&]() -> std::string {
 		NewGame(home, true);

@@ -213,6 +213,7 @@ namespace sf
 		c.launchForwardMeters = ReadF(ini, "Spell", "LaunchForwardMeters", c.launchForwardMeters, 0.0, 20.0);
 		c.kamikazeSpell = ReadStr(ini, "Spell", "KamikazeSpell", c.kamikazeSpell);
 		c.blasterFallbackSpell = ReadStr(ini, "Spell", "BlasterFallbackSpell", c.blasterFallbackSpell);
+		c.landingEffect = ReadStr(ini, "Spell", "LandingEffect", c.landingEffect);
 		c.blasterFireRate = ReadF(ini, "Spell", "BlasterFireRate", c.blasterFireRate, 0.5, 20.0);
 		c.giveSpellOnLoad = ReadB(ini, "Spell", "GiveSpellOnLoad", c.giveSpellOnLoad);
 

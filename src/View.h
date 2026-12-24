@@ -26,11 +26,15 @@ namespace sf::view
 	const Pose& Home();
 	// Back to the view they had, with the right body showing.
 	void GiveBack();
+	// The view they had is through their own eyes.
+	bool FirstPerson();
 	// For when a save loads or the game moves the player mid-flight: lets go now and brings the normal view
 	// back as soon as they have a body again.
 	void Drop();
-	// Every frame outside a flight.
-	void Idle(double a_dt);
+	// Every frame outside a flight. a_unseen: they have the view back, but their body isn't there yet.
+	void Idle(double a_dt, bool a_unseen);
+	// A different game is loading: it brings its own bodies.
+	void Forget();
 
 	// For the camera hooks.
 	bool Active();  // a flight has the camera

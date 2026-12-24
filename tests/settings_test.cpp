@@ -56,11 +56,12 @@ int main(int argc, char** argv)
 	{
 		const Config c = Load("[Input]\r\nJoystickName = Boxer, Pocket ; mine\r\nAllowGamepadFallback = yes\r\nRollAxis = 5\r\nRollInvert = 1\r\n"
 							 "DetonateSwitch = Button:3\r\nAbortSwitch = axis:4:low\r\n[Rates]\r\nRollSuperRate = 0.65\r\n[Spell]\r\nWeaponRangeMeters = 150   ; short\r\n"
-							 "KamikazeSpell = Skyrim.esm|0x012345\r\n[Camera]\r\nRollView = 0\r\n");
+							 "KamikazeSpell = Skyrim.esm|0x012345\r\nLandingEffect = none\r\n[Camera]\r\nRollView = 0\r\n");
 		CHECK(c.joystickName == "Boxer, Pocket" && c.allowGamepadFallback && c.roll.index == 5 && c.roll.invert, "text, yes/no and numbers, with comments after them");
 		CHECK(c.trigger.kind == SwitchSource::Kind::kButton && c.trigger.index == 3, "a button as the trigger, in any case");
 		CHECK(c.abort.kind == SwitchSource::Kind::kAxis && c.abort.index == 4 && c.abort.on < 0, "a switch that's on when low");
-		CHECK(Same(c.flight.roll.superRate, 0.65) && Same(c.weaponRangeMeters, 150) && c.kamikazeSpell == "Skyrim.esm|0x012345" && !c.rollView, "every section is read");
+		CHECK(Same(c.flight.roll.superRate, 0.65) && Same(c.weaponRangeMeters, 150) && c.kamikazeSpell == "Skyrim.esm|0x012345" && c.landingEffect == "none" && !c.rollView,
+			"every section is read");
 	}
 	{
 		const Config c = Load("[Quad]\r\nMassKg = 0\r\nMotorResponse = 0\r\nMaxThrustN = lots\r\nGravity = nan\r\n[Rates]\r\nYawSuperRate = 5\r\n[Input]\r\nRollRange = 0\r\n"

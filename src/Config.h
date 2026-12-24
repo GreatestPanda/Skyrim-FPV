@@ -59,6 +59,7 @@ namespace sf
 		double launchForwardMeters{ 1.0 };
 		std::string kamikazeSpell{ "Skyrim.esm|0x07A82B" };        // Fire Storm
 		std::string blasterFallbackSpell{ "Skyrim.esm|0x02B96C" };  // Ice Spike
+		std::string landingEffect{ "Skyrim.esm|0x07CD55" };        // what a summoned Daedra steps out of
 		double blasterFireRate{ 4.0 };       // shots per second
 		bool giveSpellOnLoad{ true };
 

@@ -1,7 +1,6 @@
 #pragma once
-// On-screen flight gauge, drawn with Dear ImGui on top of the game's D3D11 frame.
-// Styled after Skyrim's enemy health bar under the compass: a thin bar with pointed
-// ends that drains toward the centre, with the name above it. Std-only header.
+// What the mod draws on top of the game's picture, with Dear ImGui: the flight display, and "with SlowBlink" on
+// the title screen. The display's meters are thin bars with pointed ends, like Skyrim's own. Std-only header.
 
 #include <string>
 
@@ -36,4 +35,6 @@ namespace sf::overlay
 	// Call every frame while flying, from the game thread. Without news for half a second (a menu, a
 	// loading screen) the gauge goes away by itself.
 	void SetGauge(const Gauge& a_gauge);
+	// Call every frame while Skyrim's title screen shows. It goes away by itself as well.
+	void ShowTitle();
 }

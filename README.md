@@ -1,4 +1,6 @@
-# Skyrim FPV by SlowBlinkFPV
+# Skyrim FPV
+
+![with slowblink](assets/banner.svg)
 
 Fly through Skyrim like an FPV drone, with a real **ExpressLRS / EdgeTX radio** (USB or Bluetooth) and
 Uncrashed-style acro physics. Works on **Steam Deck** and **Windows**.
@@ -7,7 +9,7 @@ Three Conjuration spells, all **free to cast**:
 
 | Spell | Range | Your trigger switch | On impact |
 |---|---|---|---|
-| **FPV Teleport** | Unlimited | Land on the ground below you | You stand where it struck |
+| **FPV Teleport** | Unlimited | Land on the ground below you | You step out of a summoning portal where it struck |
 | **FPV Kamikaze** | 300 m | Detonate: **Fire Storm** | Fire Storm. Also goes off if it leaves its range |
 | **FPV Blaster** | 300 m | Fire the spell in your **other hand** (hold to keep firing) | The flight ends, no explosion |
 
@@ -20,8 +22,9 @@ Three Conjuration spells, all **free to cast**:
   motor lag and camera uptilt.
 - **Contact only:** a flight ends when it touches terrain, buildings, rocks, trees, props, water or a
   creature. It flies straight through invisible walls, trigger zones and collision boxes.
-- **HUD in Skyrim's style:** the spell's name and a **distance meter** under the compass, live **stick
-  gimbals** so people watching can see your inputs, and a small *SlowBlinkFPV* tag.
+- **HUD in Skyrim's style, out of its way:** the spell's name and a **distance meter** at the right edge, clear
+  of the compass, enemy health, messages and your own bars. Live **stick gimbals** so people watching can see
+  your inputs, and a small *SlowBlinkFPV* tag.
 - **Calibration wizard:** maps any radio on your first cast, with no config editing.
 - **Offline and free:** no accounts, no downloads while you play, nothing sent anywhere.
 
@@ -167,6 +170,7 @@ from the last flight never sets off a Kamikaze in your face.
 | `[Spell]` | `MaxFlightSeconds` | 0 | 0 = unlimited |
 | `[Spell]` | `WeaponRangeMeters` | 300 | Range of Kamikaze and Blaster |
 | `[Spell]` | `BlasterFireRate` | 4 | Shots per second |
+| `[Spell]` | `LandingEffect` | the Daedra portal | `none` = Teleport lands you without it |
 | `[Spell]` | `GiveSpellOnLoad` | 1 | Add the FPV spells when a save loads |
 | `[Camera]` | `RollView` | 1 | The picture leans with the drone. 0 = level horizon |
 | `[Camera]` | `ShowSticks` | 1 | Stick gimbals on screen |
@@ -220,9 +224,10 @@ src/Hooks.*         where the game calls the mod
 src/Drone.*         a flight from launch to landing
 src/View.*          the camera, and giving the view back afterwards
 src/Caster.*        carrying the hidden player along and putting them down
+src/Portal.*        the summoning portal they step out of
 src/World.*         cells, collision rays, creatures
 src/Blaster.*       shooting the other hand's spell
-src/Overlay.*       the on-screen display (Dear ImGui)
+src/Overlay.*       the on-screen display and the logo on the title screen (Dear ImGui)
 src/Input.*         finding and reading the radio (DirectInput)
 src/Config.*        settings and calibration files
 src/CrashTrail.*    SkyrimFPV.crash.log
@@ -239,5 +244,8 @@ tools/              make_esp.py (no Creation Kit needed), make_font.py, the inst
 on: use it, change it and share it, as long as you share your version's source the same way.
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists the other work in it. Skyrim itself belongs to Bethesda;
 this is a fan-made mod and not affiliated with them.
+
+The SlowBlink name and logo aren't part of that license. If you publish your own version, give it your own name
+and put your own in place of them.
 
 Sister project: [Spectral Fairy](https://github.com/GreatestPanda/spectral-fairy) (Fire, Ice and Lightning fairies).

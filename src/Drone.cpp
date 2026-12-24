@@ -9,6 +9,7 @@
 #include "FlightModel.h"
 #include "Input.h"
 #include "Overlay.h"
+#include "Portal.h"
 #include "Timing.h"
 #include "Trigger.h"
 #include "View.h"
@@ -295,6 +296,8 @@ namespace sf::drone
 		{
 			caster::NoFall();
 			caster::End();
+			if (g.kind == Kind::kTeleport)
+				portal::Open(view::FirstPerson());
 			view::GiveBack();
 			overlay::SetGauge({});
 			g_after = { g.spot, 3, 1.2, false, 3.0 };
@@ -730,7 +733,7 @@ namespace sf::drone
 			UpdateLanding(dt);
 			break;
 		case Phase::kIdle:
-			view::Idle(dt);
+			view::Idle(dt, portal::Update(dt));
 			if (g_after.noFall > 0.0) {
 				g_after.noFall -= dt;
 				caster::NoFall();
@@ -746,6 +749,8 @@ namespace sf::drone
 		g_after = {};
 		Drop("a save is loading", true);
 		caster::Forget();
+		portal::Forget();
+		view::Forget();
 	}
 
 	void OnLoadEnd()
